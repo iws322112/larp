@@ -206,8 +206,8 @@ const fn untested(
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and the
+/// title's HDR calibration fields.
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -261,7 +261,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },

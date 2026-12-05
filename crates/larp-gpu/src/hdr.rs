@@ -11,7 +11,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
 use windows::core::Interface;
@@ -46,6 +49,115 @@ pub fn paper_white() -> f32 {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Encoding {
+    Sdr,
+    Pq,
+}
+
+impl Encoding {
+    /// DXGI full-range RGB color spaces. Never guess PQ from a 10-bit format.
+    pub(crate) fn from_plane(color: u32) -> Option<Self> {
+        match color {
+            0 => Some(Self::Sdr), // RGB_FULL_G22_NONE_P709
+            12 => Some(Self::Pq), // RGB_FULL_G2084_NONE_P2020
+            _ => None,
+        }
+    }
+
+    pub(crate) fn valid_base(self, format: i32) -> bool {
+        self == Self::Sdr || format == 24 // R10G10B10A2_UNORM
+    }
+}
+
+/// The Xbox HDR compositor can put the SDR UI first and the HDR scene
+/// second. Identify that case by the declared encodings, not plane order.
+pub(crate) fn hdr_scene_is_second(colors: [Option<Encoding>; 2]) -> bool {
+    colors == [Some(Encoding::Sdr), Some(Encoding::Pq)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_both_orders_without_reordering_sdr_or_unknown_planes() {
+        use Encoding::{Pq, Sdr};
+        assert!(hdr_scene_is_second([Some(Sdr), Some(Pq)]));
+        assert!(!hdr_scene_is_second([Some(Pq), Some(Sdr)]));
+        assert!(!hdr_scene_is_second([Some(Sdr), Some(Sdr)]));
+        assert!(!hdr_scene_is_second([None, Some(Pq)]));
+    }
+
+    #[test]
+    fn only_explicit_full_range_pq_in_a_ten_bit_target_is_hdr10() {
+        assert_eq!(Encoding::from_plane(0), Some(Encoding::Sdr));
+        assert_eq!(Encoding::from_plane(12), Some(Encoding::Pq));
+        assert_eq!(Encoding::from_plane(2), None);
+        assert_eq!(Encoding::from_plane(u32::MAX), None);
+        assert!(Encoding::Pq.valid_base(24));
+        assert!(!Encoding::Pq.valid_base(28));
+        assert!(Encoding::Sdr.valid_base(24));
+    }
+}
+
+fn output_luminance() -> Option<[f32; 3]> {
+    // SAFETY: monitor and DXGI enumeration only. No display mode is changed.
+    unsafe {
+        let monitor = match crate::host::title_window() {
+            Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
+            None => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
+        let factory: IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else {
+                    break;
+                };
+                let Ok(output) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                let Ok(desc) = output.GetDesc1() else {
+                    continue;
+                };
+                if desc.Monitor != monitor || !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    || desc.BitsPerColor < 10
+                {
+                    return None;
+                }
+                let (min, peak, full) = (
+                    desc.MinLuminance,
+                    desc.MaxLuminance,
+                    desc.MaxFullFrameLuminance,
+                );
+                let peak = if peak.is_finite() && peak > 0.0 {
+                    peak
+                } else {
+                    1000.0
+                };
+                let min = if min.is_finite() && min > 0.0 && min < peak {
+                    min
+                } else {
+                    0.01
+                };
+                let full = if full.is_finite() && full > min && full <= peak {
+                    full
+                } else {
+                    peak
+                };
+                return Some([min, peak, full]);
+            }
+        }
+    }
+    None
+}
+
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -63,6 +175,9 @@ pub fn display_info() -> Option<[f32; 3]> {
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
             return None;
+        }
+        if crate::host::on_wine() {
+            return output_luminance();
         }
         let Some(d) = output_desc() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
@@ -113,7 +228,7 @@ pub fn display_info() -> Option<[f32; 3]> {
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let want_hdr = !crate::host::on_wine() && display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {

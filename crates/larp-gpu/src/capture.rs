@@ -410,7 +410,7 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves an SDR frame as PNG or an scRGB frame as packed half-float RGBA.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
@@ -418,10 +418,11 @@ pub(crate) fn save_read_back(
 ) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(false),
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(true),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => None,
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: unsupported picture format");
             return;
         }
     };
@@ -434,7 +435,24 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if let Some(bgra) = bgra {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        } else if let Some(folder) = folder() {
+            use std::io::{BufWriter, Write};
+            let path = folder.join(format!("frame-{frame}-{}x{}.rgba16f", f.Width, f.Height));
+            let result = std::fs::create_dir_all(folder)
+                .and_then(|()| std::fs::File::create(path))
+                .and_then(|file| {
+                    let mut out = BufWriter::new(file);
+                    for row in rows.chunks_exact(f.RowPitch as usize) {
+                        out.write_all(&row[..f.Width as usize * 8])?;
+                    }
+                    out.flush()
+                });
+            if let Err(error) = result {
+                tracing::warn!(%error, frame, "capture: could not write scRGB frame");
+            }
+        }
         buffer.Unmap(0, None);
     }
 }

@@ -694,7 +694,7 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
@@ -985,7 +985,7 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+        && let Some((mut texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
@@ -993,7 +993,9 @@ extern "system" fn present(
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
         // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
+        let hdr = crate::host::on_wine() && crate::hdr::display_info().is_some();
+        let mut encoding = crate::hdr::Encoding::from_plane(plane.colour_space);
+        let mut over: Vec<_> = (1..planes as usize)
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
             .filter_map(|i| unsafe {
@@ -1001,10 +1003,21 @@ extern "system" fn present(
                 (plane.count > 0 && !plane.resources.is_null())
                     .then(|| crate::resource::host_copy(*plane.resources))
                     .flatten()
+                    .map(|texture| (texture, crate::hdr::Encoding::from_plane(plane.colour_space)))
             })
             .collect();
+        if hdr && let [(scene, second)] = over.as_mut_slice()
+            && crate::hdr::hdr_scene_is_second([encoding, *second])
+        {
+            std::mem::swap(&mut texture, scene);
+            std::mem::swap(&mut encoding, second);
+        }
+        let pq = hdr && encoding == Some(crate::hdr::Encoding::Pq);
+        let over = over.into_iter()
+            .filter_map(|(texture, encoding)| (!hdr || encoding == Some(crate::hdr::Encoding::Sdr)).then_some(texture))
+            .collect::<Vec<_>>();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(&texture, &over, frame, pq);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
