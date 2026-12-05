@@ -196,6 +196,8 @@
     "setting.sharpen_intensity.label": "Schärfe (Erweitert)",
     "setting.small_cull_threshold.about": "Größe, unter der kleine Objekte ausgeblendet werden.",
     "setting.small_cull_threshold.label": "Kleinteil-Culling",
+    "setting.speaker_gain.about": "Wie laut die Töne des Controller-Lautsprechers (Telefon, GPS, Funk) auf dem Lautsprecher eines DualSense spielen: eine Verstärkung in dB zusätzlich zur Lautstärke des Spiels. Benötigt einen DualSense per USB.",
+    "setting.speaker_gain.label": "Controller-Lautsprecher-Lautstärke",
     "setting.ssro_sample_count.about": "Samples für Bildschirmraum-Reflexion und -Verdeckung.",
     "setting.ssro_sample_count.label": "SSRO-Samples",
     "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",

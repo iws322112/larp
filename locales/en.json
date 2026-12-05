@@ -196,6 +196,8 @@
     "setting.sharpen_intensity.label": "Sharpening strength (adv.)",
     "setting.small_cull_threshold.about": "Size under which small objects are not drawn.",
     "setting.small_cull_threshold.label": "Small object cull size",
+    "setting.speaker_gain.about": "How loud the controller-speaker sounds (phone, GPS, radio) play on a DualSense's speaker: a gain in dB on top of the title's own volume. A DualSense on USB.",
+    "setting.speaker_gain.label": "Controller speaker volume",
     "setting.ssro_sample_count.about": "Samples of the screen-space reflection and occlusion.",
     "setting.ssro_sample_count.label": "Screen-space samples",
     "setting.start_reason.no_update_hook": "no hook of the condition of the settings manager's update",

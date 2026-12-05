@@ -433,7 +433,10 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        // Footprints omit padding after the final row.
+        let pixel_bytes = if bgra.is_some() { 4 } else { 8 };
+        let row_bytes = f.Width as usize * pixel_bytes;
+        let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + row_bytes;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         if let Some(bgra) = bgra {
             save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
@@ -444,8 +447,8 @@ pub(crate) fn save_read_back(
                 .and_then(|()| std::fs::File::create(path))
                 .and_then(|file| {
                     let mut out = BufWriter::new(file);
-                    for row in rows.chunks_exact(f.RowPitch as usize) {
-                        out.write_all(&row[..f.Width as usize * 8])?;
+                    for row in rows.chunks(f.RowPitch as usize) {
+                        out.write_all(&row[..row_bytes])?;
                     }
                     out.flush()
                 });

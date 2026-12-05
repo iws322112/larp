@@ -24,7 +24,8 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in Enhanced `larp.exe`, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- On Windows, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- On Linux, set `LARP_DISPLAY_MODE="borderless"` in `~/.config/larp/linux.env` (the guided `linux/setup.sh` sets this by default).
 
 ---
 
@@ -36,7 +37,8 @@ Two possibilities:
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Enhanced `larp.exe`:** **No** — just run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **On Windows with Enhanced `larp.exe`:** **No** — just run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **On Linux / Proton:** **No** — `nvidiaProfileInspector` and `larp nv-profile` only apply to Windows D3D12 DRS profiles. Under Proton (`vkd3d-proton`), `linux/run.sh` configures `VKD3D_CONFIG=pipeline_library_app_cache`, `__GL_SHADER_DISK_CACHE=1`, and `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` automatically.
 - **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`larp.exe`**! Because the executable is named **`larp.exe`**, adding `victory.exe` leaves `larp.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `larp.exe` is still at 512 MiB).
 - **Manual NVIDIA Profile Inspector steps (if using stock `larp.exe`):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `larp`.
@@ -74,3 +76,8 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
 - The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+
+---
+
+### 10. Does `larp` work on Linux / Proton / NixOS?
+Yes. Run `./linux/build.sh` to cross-compile `larp.exe` with `cargo-xwin`, run `./linux/setup.sh` for interactive setup (Proton prefix, optional `d3dcompiler_47.dll`, and `nvngx_dlss.dll`), and launch with `./linux/run.sh`. See **[docs/linux.md](linux.md)** for full instructions, Nix/`devenv`/`direnv` support, and AMD RADV patches.

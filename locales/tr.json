@@ -196,6 +196,8 @@
     "setting.sharpen_intensity.label": "Keskinleştirme (gel.)",
     "setting.small_cull_threshold.about": "Altında kalan küçük nesnelerin çizilmeyeceği boyut.",
     "setting.small_cull_threshold.label": "Küçük nesne eleme",
+    "setting.speaker_gain.about": "Kumanda hoparlörü seslerinin (telefon, GPS, telsiz) DualSense hoparlöründe ne kadar yüksek çalacağı: oyunun kendi ses düzeyinin üzerine dB cinsinden kazanç. USB ile bağlı bir DualSense gerekir.",
+    "setting.speaker_gain.label": "Kumanda hoparlörü ses düzeyi",
     "setting.ssro_sample_count.about": "Ekran alanı yansıma ve oklüzyon örnek sayısı.",
     "setting.ssro_sample_count.label": "SSRO örnekleri",
     "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",

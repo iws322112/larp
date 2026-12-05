@@ -196,6 +196,8 @@
     "setting.sharpen_intensity.label": "銳化強度 (進階)",
     "setting.small_cull_threshold.about": "小於此尺寸的小物件將不會被繪製。",
     "setting.small_cull_threshold.label": "小物件剔除閾值",
+    "setting.speaker_gain.about": "控制器揚聲器聲音（電話、GPS、無線電）在 DualSense 揚聲器上的響度：在遊戲本身音量之上的 dB 增益。需要透過 USB 連接的 DualSense。",
+    "setting.speaker_gain.label": "控制器揚聲器音量",
     "setting.ssro_sample_count.about": "螢幕空間反射與遮蔽的取樣數。",
     "setting.ssro_sample_count.label": "螢幕空間取樣",
     "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",

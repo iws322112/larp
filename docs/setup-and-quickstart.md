@@ -1,5 +1,8 @@
 # Setup, Quick Start & Save Migration Guide
 
+> [!TIP]
+> **Running on Linux / SteamOS / NixOS?** See the dedicated **[Linux / Proton Guide](linux.md)** (`linux/build.sh`, interactive `linux/setup.sh`, and `linux/run.sh`) instead of the Windows `.cmd` steps below.
+
 > **Important:** This repository contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
@@ -141,4 +144,4 @@ Larp does not require an external launcher, but if you want to build and launch 
      "recommended": {}
    }
    ```
-4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE` (to the compiled `.dxil` shader directory, not raw `.hlsl` sources), `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.

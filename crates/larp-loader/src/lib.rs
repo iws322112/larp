@@ -24,19 +24,25 @@
 mod console_insn;
 mod crash;
 mod detour;
+pub mod haptics;
 mod hooks;
+mod pad_audio;
+pub mod pad_effects;
 pub mod prepare;
+mod ps5_rumble;
 mod after;
 pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+pub mod sony_pad;
 mod stacks;
 mod threads;
 mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+mod vehicle_notch;
 mod windows;
 
 pub use crash::{

@@ -22,7 +22,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard alongside any gamepad (needed when a keyboard advertises a HID gamepad interface, such as QMK/VIA Keychron boards); `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
@@ -31,14 +31,32 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
 | `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_SONY_PAD` | `0`, `1` | `1` on Wine | Direct-HID DualSense/DS4 stack via `Z:\dev\hidrawN` (avoids SDL/XInput conflicts). |
+| `LARP_DUALSENSE_RUMBLE` | `0`, `1` | `1` | Set `0` to disable HID motor rumble while keeping 4-channel USB audio haptics. |
+| `LARP_RUMBLE_GAIN` | `0.5`-`8` | `1` | Sony pad motor strength multiplier. |
+| `LARP_HAPTICS_GAIN_DB` | float (dB) | `8.0` | DualSense 4-channel 48 kHz USB audio haptics gain in dB. |
+| `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs DualSense USB audio haptics initialization and routing events. |
+| `LARP_SPEAKER` | `0`, `1` | `1` | Routes controller-speaker audio (phone, GPS, radio) to the DualSense USB speaker. Needs a DualSense on USB at launch; without one the audio stays on the main output. |
+| `LARP_SPEAKER_GAIN_DB` | float (dB) | `10` | DualSense speaker gain in dB (also live in `F10` -> `Controller speaker volume`). |
+| `LARP_SPEAKER_SCANNER` | `0`, `1` | `0` | Set `1` to mirror police scanner audio onto the DualSense speaker. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs decoded trigger/lightbar effect events from the title and each change of a trigger's effect. |
+| `LARP_DUALSENSE_ICONS_PATH` | `<dir>` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
+| `LARP_CONTROLS_INI` | `<path>` | `<larp>\controls.ini` | Explicit path to a custom `controls.ini` keybind file. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
+| `LARP_RESOLUTION` | `<WxH>` (e.g. `2560x1440`) | preset default | Overrides output size (`v4+` supports `1440p`, `1080p`, `936p`, `720p` cleanly). |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F10` menu). |
+| `LARP_UPSCALER` | `off`, `dlss`, `fsr` | `dlss` / `fsr` | Selects active upscaler (`0` off, `dlss`, or `fsr`). |
+| `LARP_UPSCALER_SCALE` | `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | `performance` | Sets internal render scale factor (both named presets and numeric ratios work). |
+| `LARP_SHARPENING` | `off` or `0.0..1.0` | `off` | Sets upscaler sharpening pass intensity. |
+| `LARP_REFLEX` | `off`, `on`, `boost` | `on` | Configures NVIDIA Reflex low-latency mode. |
+| `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | `off` | Enables DLSS/FSR Frame Generation multiplier. |
+| `LARP_FRAME_GENERATOR` | `dlss`, `fsr` | `dlss` / `fsr` | Chooses frame generation backend when both DLL sets are present. |
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
@@ -67,9 +85,34 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_WORKER_STACK_MB` | `0`, `<1..1024>` | `64` under Wine, Rust default elsewhere | Stack size of the pipeline worker threads. Under Wine, vkd3d-proton's DXIL to SPIR-V translation can recurse past the 2 MiB default. Reserved, not committed. `0` = Rust default (2 MiB). |
 | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
 | `LARP_WINE_NO_SPARSE` | `0`, `1` | `1` under Wine, `0` elsewhere | No reserved (tiled) buffers: ray tracing structure memory, the positions pool and streamed geometry buffers are made whole. Works around an NVIDIA driver GPU VA mapping failure under Proton + vkd3d-proton (`intermapRegisterDmaMapping: Failed to insert new mapping node`) that took the whole PC down. `0` = keep reserved buffers. |
+| `LARP_SHADER_REPLACE` | `<dir>` | `Larp\bin\shader-replace` / `target/shader-replace` | Directory containing compiled **`.dxil`** replacement shaders (built by `linux/build.sh` on Linux; do not point at raw `.hlsl` sources). |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
-| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` (`128` in `run.sh`) | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_DSTORAGE_CACHE_GB` | integer GiB | `64` in `run.sh` | Maximum DirectStorage decoded-asset disk cache size in GiB. |
+| `LARP_PHONE_PHOTO_BACK` | `0`, `1` | `1` | Enables `960x536` linear `R8G8B8A8_UNORM` readback so saved phone-camera photos are not black. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
+
+---
+
+## 3. Linux / Proton Launcher Variables (`linux/setup.sh` & `linux/run.sh`)
+
+Used by the Linux wrapper scripts (and stripped/translated cleanly before launching `larp.exe`; full guide in **[docs/linux.md](linux.md)**):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARP_HOME` | `~/.local/share/larp` | Base directory outside the git repo for `pfx/`, `cache/`, `data/`, `dlss/`, `logs/`, and `play.log`. |
+| `LARP_GAME_EXE` | unset | Path to `game_scarlett_master.exe` or its folder (persisted in `~/.config/larp/linux.env`). |
+| `LARP_LINUX_CONFIG` | `~/.config/larp/linux.env` | Overrides path to the persistent Linux config file. |
+| `LARP_LINUX_GPU` | `auto` | Overrides GPU vendor detection (`auto`, `nvidia`, `amd`). |
+| `PROTONPATH` | auto-detected | Overrides the Steam Proton directory passed to `umu-run`. |
+| `WINEDLLOVERRIDES` | `dxgi=n,b;d3dcompiler_47=n,b` | Prepended by `linux/run.sh` (unless already specified) so DXVK `dxgi.dll` and native `d3dcompiler_47.dll` load instead of Wine builtins. |
+| `D3DCOMPILER_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in NuGet extraction of native x64 `d3dcompiler_47.dll` in `linux/setup.sh`. |
+| `DLSS_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of x64 `nvngx_dlss.dll` (`NVIDIA/DLSS` `v310.9.16`) in `linux/setup.sh`. |
+| `LARP_NO_NETNS` | `0` | Set `1` (or `--no-netns`) to disable `unshare --user --map-current-user --net` network isolation. |
+| `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watches `/dev/input` so hotplugged controllers reach Wine inside an isolated netns. |
+| `VKD3D_FORCE_WAVE32` | `1` (on AMD) | Caps `WaveLaneCountMax` to 32 on Mesa RADV when using patched `vkd3d-proton`. |
+| `GLIBC_TUNABLES` | `glibc.pthread.rseq=0` | Disables `rseq` under Wine for thread stability. |
+| `DISABLE_LSFGVK` | `1` | Disables Lossless Scaling Vulkan layer interference unless explicitly overridden. |

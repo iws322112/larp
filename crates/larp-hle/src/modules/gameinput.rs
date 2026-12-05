@@ -28,6 +28,7 @@ pub mod mouse;
 mod playstation;
 mod script;
 mod sdl;
+mod sony_hid;
 mod stats;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -231,6 +232,13 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// Whether a pressed host pad suppresses keyboard/mouse fallback into pad slots.
+/// Explicit `LARP_CONTROLS=mnk` keeps KB+M active alongside any connected pad
+/// (including keyboards that expose a HID gamepad interface).
+fn suppress_keyboard_pad(host_pad_used: bool, mode: mouse::ControlsMode) -> bool {
+    host_pad_used && mode != mouse::ControlsMode::Mnk
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -730,7 +738,11 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let typed = if suppress_keyboard_pad(HOST_PAD_USED.load(Ordering::Relaxed), mouse::controls_mode()) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -807,7 +819,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(sony_hid::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1659,5 +1671,21 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mouse::ControlsMode;
+    use super::suppress_keyboard_pad;
+
+    #[test]
+    fn mnk_mode_keeps_keyboard_active_when_pad_is_used() {
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Auto));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Mnk));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Pad));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Auto));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Pad));
+        assert!(!suppress_keyboard_pad(true, ControlsMode::Mnk));
     }
 }

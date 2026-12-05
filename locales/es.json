@@ -176,6 +176,8 @@
     "setting.sharpen_intensity.label": "Intensidad de sharpening (av.)",
     "setting.small_cull_threshold.about": "Tamaño por debajo del cual los objetos pequeños no se dibujan.",
     "setting.small_cull_threshold.label": "Tamaño de cull",
+    "setting.speaker_gain.about": "Volumen de los sonidos del altavoz del mando (teléfono, GPS, radio) en el altavoz de un DualSense: ganancia en dB sobre el volumen del propio juego. Un DualSense por USB.",
+    "setting.speaker_gain.label": "Volumen del altavoz del mando",
     "setting.ssro_sample_count.about": "Muestras de la reflexión y la oclusión screen-space.",
     "setting.ssro_sample_count.label": "Muestras screen-space",
     "setting.start_reason.no_update_hook": "sin hook de la condición de la actualización del gestor de ajustes",

@@ -1,0 +1,191 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+      - linux-support
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'Bad3r/larp'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Verify DXC compiler
+        shell: pwsh
+        run: |
+          $kitsDxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName
+          if ($kitsDxc) {
+            $selected = $kitsDxc[-1].FullName
+            Write-Host "Found Windows Kits dxc.exe: $selected"
+          } elseif ($pathDxc = Get-Command dxc -ErrorAction SilentlyContinue) {
+            Write-Host "Found dxc on PATH: $($pathDxc.Source)"
+          } else {
+            Write-Error "dxc.exe was not found in Windows Kits or on PATH."
+            exit 1
+          }
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release
+
+      - name: Build larp.exe and replacement shaders
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $exePath = "target/x86_64-pc-windows-msvc/release/larp.exe"
+          if (-not (Test-Path -Path $exePath -PathType Leaf)) {
+            Write-Error "Missing compiled binary: $exePath"
+            exit 1
+          }
+
+          $dxilFiles = Get-ChildItem -Path "target/shader-replace" -Filter "*.dxil" -File -ErrorAction SilentlyContinue
+          if (-not $dxilFiles -or $dxilFiles.Count -lt 1) {
+            Write-Error "No compiled .dxil files found in target/shader-replace/"
+            exit 1
+          }
+          Write-Host "Compiled larp.exe and $($dxilFiles.Count) replacement .dxil shaders."
+
+          New-Item -ItemType Directory -Force -Path "staging/shader-replace" | Out-Null
+          Copy-Item -Path $exePath -Destination "staging/larp.exe" -Force
+          Copy-Item -Path "target/shader-replace/*" -Destination "staging/shader-replace/" -Recurse -Force
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-windows-build
+          path: staging/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    if: github.repository == 'Bad3r/larp'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: larp-windows-build
+          path: build-out
+
+      - name: Validate Linux scripts
+        shell: bash
+        run: |
+          bash -n linux/*.sh
+          shellcheck -s bash linux/*.sh
+
+      - name: Package release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f build-out/larp.exe ]]; then
+            echo "error: missing build-out/larp.exe" >&2
+            exit 1
+          fi
+          dxil_count="$(find build-out/shader-replace -maxdepth 1 -type f -name '*.dxil' | wc -l)"
+          if [[ "$dxil_count" -lt 1 ]]; then
+            echo "error: no compiled .dxil files in build-out/shader-replace" >&2
+            exit 1
+          fi
+
+          rm -rf dist bundle
+          mkdir -p dist bundle/larp-linux/target/x86_64-pc-windows-msvc/release
+
+          cp build-out/larp.exe dist/larp.exe
+          (cd build-out && zip -qr ../dist/larp-shader-replace.zip shader-replace)
+
+          cp .larp-root LICENSE README.md bundle/larp-linux/
+          cp -r linux docs patches bundle/larp-linux/
+          chmod 0755 bundle/larp-linux/linux/*.sh
+          chmod 0644 bundle/larp-linux/linux/common.sh bundle/larp-linux/linux/config.example.env
+          cp build-out/larp.exe bundle/larp-linux/target/x86_64-pc-windows-msvc/release/larp.exe
+          cp -r build-out/shader-replace bundle/larp-linux/target/shader-replace
+
+          tar -C bundle -czf dist/larp-linux-bundle.tar.gz larp-linux
+          (cd dist && sha256sum larp.exe larp-shader-replace.zip larp-linux-bundle.tar.gz > SHA256SUMS.txt)
+
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA::7}"
+          COMMIT_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d HEAD)"
+          COMMIT_ISO="$(TZ=UTC git show -s --format=%cd --date=iso-strict HEAD)"
+          COMMIT_SUBJECT="$(git show -s --format=%s HEAD)"
+          TAG="build-${COMMIT_DATE}-${SHORT_SHA}"
+          TITLE="larp ${TAG} (${REF_NAME})"
+
+          exe_size="$(wc -c < dist/larp.exe)"
+          shader_zip_size="$(wc -c < dist/larp-shader-replace.zip)"
+          bundle_size="$(wc -c < dist/larp-linux-bundle.tar.gz)"
+          sums_size="$(wc -c < dist/SHA256SUMS.txt)"
+
+          exe_sha="$(awk '$2=="larp.exe"{print $1}' dist/SHA256SUMS.txt)"
+          shader_zip_sha="$(awk '$2=="larp-shader-replace.zip"{print $1}' dist/SHA256SUMS.txt)"
+          bundle_sha="$(awk '$2=="larp-linux-bundle.tar.gz"{print $1}' dist/SHA256SUMS.txt)"
+          sums_sha="$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')"
+
+          cat > release-notes.md <<EOF
+          Automated release built from branch \`${REF_NAME}\` at commit \`${SHA}\` (${COMMIT_ISO}).
+
+          **Commit:** ${COMMIT_SUBJECT}
+
+          ### Assets
+          | File | Size (bytes) | SHA-256 | Notes |
+          |---|---:|---|---|
+          | \`larp.exe\` | \`${exe_size}\` | \`${exe_sha}\` | Standalone Windows \`x86_64-pc-windows-msvc\` binary |
+          | \`larp-shader-replace.zip\` | \`${shader_zip_size}\` | \`${shader_zip_sha}\` | Precompiled replacement \`.dxil\` shaders (\`shader-replace/\`) |
+          | \`larp-linux-bundle.tar.gz\` | \`${bundle_size}\` | \`${bundle_sha}\` | Self-contained Linux archive (\`larp.exe\`, compiled shaders, \`linux/*.sh\`, \`docs/\`, \`patches/\`) |
+          | \`SHA256SUMS.txt\` | \`${sums_size}\` | \`${sums_sha}\` | Checksums for release archives and binary |
+
+          ### Quick Start
+          - **Linux (Proton / \`umu-run\`):** Extract \`larp-linux-bundle.tar.gz\`, enter \`larp-linux/\`, then run \`./linux/setup.sh\` and \`./linux/run.sh\`.
+          - **Windows:** Copy \`larp.exe\` into \`Larp\\bin\\larp.exe\` and extract \`shader-replace/\` from \`larp-shader-replace.zip\` beside it in \`Larp\\bin\\shader-replace\\\`.
+
+          Zero proprietary, copyrighted, game, SDK, or GPU vendor binaries (\`d3dcompiler_47.dll\`, \`nvngx_*.dll\`, \`amd_fidelityfx_*.dll\`) are included in these archives.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --notes-file release-notes.md --latest
+          fi
