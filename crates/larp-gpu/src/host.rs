@@ -5137,6 +5137,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             }
             match what {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                    // Apply the same predicate as for the word in guest memory.
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
@@ -11098,6 +11099,11 @@ impl HostList {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
@@ -12810,6 +12816,10 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+        }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = !pq && own == (width, height)
@@ -14172,3 +14182,6 @@ mod tests {
         SHOWN_IN.store(0, Ordering::Release);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod wait_test_support;

@@ -5,19 +5,22 @@ umask 077
 
 die() { printf 'cnf-offline: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' "Usage: $0 [--sdr] [--fsr4] [GAME_DIR]" "       $0 [--play | --probe] [GAME_DIR]" "       $0 --check"
+    printf '%s\n' "Usage: $0 [--sdr] [--fsr4] [--no-pr185] [GAME_DIR]" "       $0 [--play | --probe] [GAME_DIR]" "       $0 --check"
 }
 default_game="$HOME/Games/GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 hdr=1
 fsr=0
-while [[ ${1:-} == --sdr || ${1:-} == --fsr4 ]]; do
+pr185=1
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --sdr) hdr=0 ;;
         --fsr4) fsr=1 ;;
+        --no-pr185) pr185=0 ;;
+        *) break ;;
     esac
     shift
 done
-if (( ! hdr || fsr )) && [[ ${1:-} != --play ]]; then
+if (( ! hdr || fsr || ! pr185 )) && [[ ${1:-} != --play ]]; then
     set -- --play "$@"
 fi
 mode=${1:---play}
@@ -82,13 +85,19 @@ if [[ "$mode" == --play ]]; then
            --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
            --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
            --setenv LARP_WINE_NO_SPARSE 0)
+    if (( ! pr185 )); then
+        args+=(--setenv LARP_FAST_HEAP_TABLES 0
+               --setenv LARP_OPT_COPY_BATCH 0
+               --setenv LARP_OPT_VIEW_MIRROR 0
+               --setenv LARP_OPT_LIST_REUSE 0
+               --setenv LARP_OPT_RELEASE_HELD 0)
+    fi
     if (( fsr )); then
         [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
            -f "$base/fsr4/amdxc64.dll" && -f "$base/fsr4/amdxcffx64.dll" ]] ||
             die 'the local FidelityFX runtime is missing'
         args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
-               --setenv FSR4_UPGRADE 1 --setenv LARP_UPSCALER fsr
-               --setenv LARP_UPSCALER_SCALE 0.6666667 --setenv LARP_FRAME_GENERATION 0)
+               --setenv FSR4_UPGRADE 1)
     fi
     pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || pad=
     if [[ "$pad" =~ ^/dev/input/event[0-9]+$ && -c "$pad" && -r "$pad" ]] &&
