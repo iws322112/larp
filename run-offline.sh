@@ -87,8 +87,7 @@ if [[ "$mode" == --play ]]; then
            -f "$base/fsr4/amdxc64.dll" && -f "$base/fsr4/amdxcffx64.dll" ]] ||
             die 'the local FidelityFX runtime is missing'
         args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
-               --setenv FSR4_UPGRADE 1 --setenv LARP_UPSCALER fsr
-               --setenv LARP_UPSCALER_SCALE 0.6666667 --setenv LARP_FRAME_GENERATION 0)
+               --setenv FSR4_UPGRADE 1)
     fi
     pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || pad=
     if [[ "$pad" =~ ^/dev/input/event[0-9]+$ && -c "$pad" && -r "$pad" ]] &&
