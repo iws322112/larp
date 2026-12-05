@@ -80,7 +80,8 @@ if [[ "$mode" == --play ]]; then
            --setenv PULSE_SERVER unix:/session/pulse/native
            --setenv LARP_FRAME_RATE 240 --setenv VKD3D_FRAME_RATE 240
            --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
-           --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0)
+           --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
+           --setenv LARP_WINE_NO_SPARSE 0)
     if (( fsr )); then
         [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
            -f "$base/fsr4/amdxc64.dll" && -f "$base/fsr4/amdxcffx64.dll" ]] ||
