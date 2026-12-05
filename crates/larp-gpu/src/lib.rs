@@ -112,6 +112,10 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+pub use planes::set_hdr_shadow_gain;
+mod hdr;
+#[cfg(windows)]
+pub use hdr::enable as enable_hdr;
 mod stall;
 pub mod streamed;
 pub mod tablefill;

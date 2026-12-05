@@ -11743,6 +11743,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    scrgb: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -12279,15 +12280,23 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        pq: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let Some(source_format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        if pq && !crate::hdr::Encoding::Pq.valid_base(source_format.0) {
+            if frame.is_power_of_two() {
+                tracing::warn!(frame, format = source_format.0, "HDR scene does not have a 10-bit source");
+            }
+            return None;
+        }
+        let format = if pq { DXGI_FORMAT_R16G16B16A16_FLOAT } else { source_format };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
@@ -12309,7 +12318,7 @@ impl Host {
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
-        let whole = own == (width, height);
+        let whole = !pq && own == (width, height);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12360,11 +12369,32 @@ impl Host {
                 }
             }
         }
+        if p.scrgb != pq {
+            let space = if pq {
+                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            };
+            // SAFETY: the live swap chain supports color-space queries.
+            let applied = unsafe {
+                p.swap_chain.CheckColorSpaceSupport(space).is_ok_and(|flags| {
+                    flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+                }) && p.swap_chain.SetColorSpace1(space).is_ok()
+            };
+            if !applied {
+                if frame.is_power_of_two() {
+                    tracing::warn!(frame, space = space.0, "swap chain: color space unavailable");
+                }
+                return None;
+            }
+            p.scrgb = pq;
+            tracing::info!(width, height, format = format.0, space = space.0, "swap chain: color space applied");
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        if !pq && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -12422,10 +12452,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, source_format, false, pq);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, pq);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -12559,6 +12589,7 @@ impl Host {
                 width,
                 height,
                 format,
+                scrgb: false,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -12570,7 +12601,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.

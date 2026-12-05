@@ -47,6 +47,8 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Near-black gain for the HDR scene before the interface is blended.
+    HdrShadowGain,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -67,6 +69,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::HdrShadowGain => Some("40"),
         }
     }
 
@@ -81,7 +84,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::HdrShadowGain => false,
         }
     }
 }
@@ -187,8 +191,8 @@ const fn untested(
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and the
+/// title's HDR calibration fields.
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",
@@ -222,9 +226,19 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "hdr_shadow_gain",
+        page: Page::Picture,
+        label: "HDR shadow brightness",
+        about: "Brightens the HDR scene below paper white. Higher values brighten shadows more. 1 leaves the original scene brightness.",
+        target: Target::HdrShadowGain,
+        choices: &[c("1", 1.0), c("4", 4.0), c("8", 8.0), c("16", 16.0), c("24", 24.0), c("40", 40.0), c("56", 56.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "upscaler",

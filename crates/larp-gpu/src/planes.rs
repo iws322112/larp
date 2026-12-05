@@ -17,9 +17,8 @@
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
-//! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! In HDR the PQ scene and SDR interface are converted to linear scRGB
+//! before blending.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -28,9 +27,16 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+static SHADOW_GAIN: AtomicU32 = AtomicU32::new(40.0_f32.to_bits());
+
+pub fn set_hdr_shadow_gain(gain: f32) {
+    SHADOW_GAIN.store(gain.to_bits(), Ordering::Relaxed);
+}
+
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
+cbuffer Picture : register(b0) { float shadow_gain; };
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -43,6 +49,36 @@ Corner corner(uint i : SV_VertexID) {
 }
 float4 texel(Corner c) : SV_Target {
     return plane.Sample(stretch, c.uv);
+}
+float shadow_scale(float brightest, float knee, float gain) {
+    float level = saturate(brightest / knee);
+    float lift = (gain - 1.0) * (1.0 - level);
+    return (1.0 + lift) / (1.0 + level * lift);
+}
+float4 hdr_scene(Corner c) : SV_Target {
+    float3 pq = saturate(plane.Sample(stretch, c.uv).rgb);
+    float3 p = pow(pq, 32.0 / 2523.0);
+    float3 nits = 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) /
+        (2413.0 / 128.0 - (2392.0 / 128.0) * p), 16384.0 / 2610.0);
+    // Scale all channels together. The lift rolls off smoothly to zero
+    // at paper white, with a finite gain near black.
+    float brightest = max(nits.r, max(nits.g, nits.b));
+    float broad = shadow_scale(brightest, 203.0, min(shadow_gain, 8.0));
+    // Keep an extra lift for near-black detail below 20 nits. This leaves
+    // the midtones and highlights from the wider curve alone.
+    float deep = shadow_scale(brightest * broad, 20.0, max(1.0, shadow_gain - 7.0));
+    nits *= broad * deep;
+    const float3x3 from_2020 = float3x3(
+         1.660491, -0.587641, -0.072850,
+        -0.124550,  1.132900, -0.008349,
+        -0.018151, -0.100579,  1.118730);
+    return float4(mul(from_2020, nits / 80.0), 1.0);
+}
+float4 hdr_interface(Corner c) : SV_Target {
+    float4 ui = plane.Sample(stretch, c.uv);
+    float3 straight = saturate(ui.rgb / max(ui.a, 0.00001));
+    const float paper_white = 203.0 / 80.0;
+    return float4(pow(straight, 2.2) * paper_white * ui.a, ui.a);
 }
 "#;
 
@@ -60,7 +96,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, bool, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -109,9 +145,17 @@ impl Pass {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             ..Default::default()
         };
+        let constants = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let params = [param, constants];
         let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: 1,
-            pParameters: &param,
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
             NumStaticSamplers: 1,
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -145,26 +189,31 @@ impl Pass {
 
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, hdr: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, hdr)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, hdr) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, hdr, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let entry = match (hdr, blend) {
+            (true, false) => s!("hdr_scene"),
+            (true, true) => s!("hdr_interface"),
+            (false, _) => s!("texel"),
+        };
+        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -221,9 +270,10 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    hdr: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend, hdr) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -245,6 +295,9 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
+        if hdr && !blend {
+            list.SetGraphicsRoot32BitConstant(1, SHADOW_GAIN.load(Ordering::Relaxed), 0);
+        }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
