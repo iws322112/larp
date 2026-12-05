@@ -61,6 +61,7 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Arc<[u8]>,
+    pub(crate) renodx: Option<crate::renodx::Role>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -110,6 +111,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
+                renodx: crate::renodx::role(stage, bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -378,6 +380,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Arc::from([]),
+        renodx: first.renodx,
         translated,
         quad: OnceLock::new(),
     }))

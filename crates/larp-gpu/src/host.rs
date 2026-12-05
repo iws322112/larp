@@ -12428,6 +12428,7 @@ impl Host {
                 return None;
             }
             p.scrgb = pq;
+            crate::hdr::set_scrgb_active(pq);
             tracing::info!(width, height, format = format.0, space = space.0, "swap chain: color space applied");
         }
         // Frame generation shows the frame itself, behind the frames it

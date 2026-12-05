@@ -382,7 +382,7 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = if scrgb { 203.0 } else { crate::hdr::paper_white() };
+        let paper_white = crate::hdr::paper_white();
         let flags: u32 = if scrgb {
             if blend { 4 } else { 3 }
         } else if hdr && blend {
