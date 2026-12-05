@@ -59,6 +59,17 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // Wine presents HDR as linear Rec.709 scRGB, where 1.0 is 80 nits.
+    if (flags == 3u) {
+        float3 rgb = pq_to_linear(col.rgb) * (exposure_mul / 80.0);
+        return float4(mul(float3x3(1.660491, -0.587641, -0.072850,
+                                   -0.124550, 1.132900, -0.008349,
+                                   -0.018151, -0.100579, 1.118730), rgb), 1.0);
+    }
+    if (flags == 4u) {
+        float3 straight = saturate(col.rgb / max(col.a, 0.00001));
+        return float4(pow(straight, 2.2) * (paper_white_nits / 80.0) * col.a, col.a);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -344,6 +355,7 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    scrgb: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -371,7 +383,9 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let flags: u32 = if scrgb {
+            if blend { 4 } else { 3 }
+        } else if hdr && blend {
             2
         } else if hdr {
             1

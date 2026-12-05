@@ -1,0 +1,163 @@
+#!/usr/bin/bash
+# Keep Wine, the game and its helper processes inside the same namespace.
+set -euo pipefail
+umask 077
+
+die() { printf 'cnf-offline: %s\n' "$*" >&2; exit 1; }
+usage() {
+    printf '%s\n' "Usage: $0 [--sdr] [--fsr4] [GAME_DIR]" "       $0 [--play | --probe] [GAME_DIR]" "       $0 --check"
+}
+default_game="$HOME/Games/GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+hdr=1
+fsr=0
+while [[ ${1:-} == --sdr || ${1:-} == --fsr4 ]]; do
+    case "$1" in
+        --sdr) hdr=0 ;;
+        --fsr4) fsr=1 ;;
+    esac
+    shift
+done
+if (( ! hdr || fsr )) && [[ ${1:-} != --play ]]; then
+    set -- --play "$@"
+fi
+mode=${1:---play}
+case "$mode" in
+    --help|-h) usage; exit 0 ;;
+    --check) [[ $# == 1 ]] || { usage >&2; exit 2; } ;;
+    --probe|--play)
+        [[ $# -le 2 ]] || { usage >&2; exit 2; }
+        game_dir=${2:-"$default_game"}
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+[[ $EUID != 0 ]] || die 'run this as your normal user'
+base=${XDG_DATA_HOME:-"$HOME/.local/share"}/cnf-offline
+[[ "$base" = /* && ! -L "$base" ]] || die 'expected an absolute, non-symlinked runtime directory'
+[[ -d "$base" && $(stat -c '%u:%a' -- "$base") = "$EUID:700" ]] ||
+    die "missing private runtime directory at $base"
+for part in app state; do
+    [[ -d "$base/$part" && ! -L "$base/$part" && $(stat -c '%u:%a' -- "$base/$part") = "$EUID:700" ]] ||
+        die "missing private runtime subdirectory at $base/$part"
+done
+[[ -f "$base/app/larp.exe" && -d "$base/app/shader-replace" ]] || die 'the CNF build is missing'
+[[ -x /usr/bin/bwrap && -x /usr/bin/wine && -x /usr/bin/wineserver ]] ||
+    die 'Bubblewrap and Wine must be installed'
+
+args=(--unshare-user --disable-userns --unshare-all --cap-drop ALL
+      --new-session --die-with-parent --clearenv --hostname cnf-offline
+      --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib
+      --symlink usr/lib /lib64 --proc /proc --dev /dev --tmpfs /tmp
+      --ro-bind /sys/devices/system/cpu /sys/devices/system/cpu
+      --ro-bind /etc/fonts /etc/fonts
+      --dir /home/player --perms 0700 --dir /session
+      --ro-bind "$base/app" /app --bind "$base/state" /state
+      --setenv HOME /home/player --setenv USER player --setenv PATH /usr/bin
+      --setenv XDG_RUNTIME_DIR /session --setenv WINEPREFIX /state/prefix
+      --setenv WINEDEBUG -all --setenv LARP_CACHE_DIR 'Z:\state\cache'
+      --setenv LARP_DATA_DIR 'Z:\state\data'
+      --setenv LARP_SHADER_REPLACE 'Z:\app\shader-replace'
+      --setenv LARP_NO_MODS 1
+      --setenv LARP_NATIVE_SHADERS '0873f80dd84a3c5c 32ed072b9f845048 3592426e3e9142d8 36f04a4ed0ad1d9b b58eb3ca6ee46427 f22a76fcb967ee59 f607780aa8e502d0'
+      --setenv MESA_SHADER_CACHE_DIR /state/mesa-cache
+      --setenv VKD3D_SHADER_CACHE_PATH /state/vkd3d-cache
+      --setenv WINEDLLOVERRIDES 'd3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe,mscoree,mshtml=d'
+      --chdir /app)
+if [[ "$mode" != --check ]]; then
+    game=$(realpath -e -- "$game_dir") || die 'game directory does not exist'
+    [[ -d "$game" && "$game" != / ]] || die 'expected the game directory'
+    [[ -f "$game/game_scarlett_master.exe" && ! -L "$game/game_scarlett_master.exe" ]] ||
+        die 'expected a regular game_scarlett_master.exe'
+    args+=(--ro-bind "$game" /game --setenv LARP_GAME_DIR 'Z:\game')
+fi
+if [[ "$mode" == --play ]]; then
+    display=${WAYLAND_DISPLAY:-}
+    [[ -n ${XDG_RUNTIME_DIR:-} && -n "$display" && "$display" != */* &&
+        -S "$XDG_RUNTIME_DIR/$display" ]] || die 'play requires a Wayland session'
+    audio_socket="$XDG_RUNTIME_DIR/pulse/native"
+    [[ -S "$audio_socket" ]] || die 'play requires a local PipeWire-Pulse or PulseAudio socket'
+    # The title requires a Wine playback device when it enters its first menu.
+    args+=(--ro-bind "$audio_socket" /session/pulse/native
+           --setenv PULSE_SERVER unix:/session/pulse/native
+           --setenv LARP_FRAME_RATE 240 --setenv VKD3D_FRAME_RATE 240
+           --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
+           --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
+           --setenv LARP_WINE_NO_SPARSE 0)
+    if (( fsr )); then
+        [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
+           -f "$base/fsr4/amdxc64.dll" && -f "$base/fsr4/amdxcffx64.dll" ]] ||
+            die 'the local FidelityFX runtime is missing'
+        args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
+               --setenv FSR4_UPGRADE 1 --setenv LARP_UPSCALER fsr
+               --setenv LARP_UPSCALER_SCALE 0.6666667 --setenv LARP_FRAME_GENERATION 0)
+    fi
+    pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || pad=
+    if [[ "$pad" =~ ^/dev/input/event[0-9]+$ && -c "$pad" && -r "$pad" ]] &&
+        props=$(udevadm info --query=property --name="$pad"); then
+        if [[ $'\n'$props$'\n' == *$'\nID_INPUT_JOYSTICK=1\n'* &&
+              $'\n'$props$'\n' != *$'\nID_INPUT_KEYBOARD=1\n'* &&
+              $'\n'$props$'\n' != *$'\nID_INPUT_MOUSE=1\n'* ]]; then
+            args+=(--dev-bind "$pad" "$pad" --setenv SDL_JOYSTICK_DISABLE_UDEV 1
+                   --setenv SDL_JOYSTICK_DEVICE "$pad")
+        fi
+    fi
+    render=
+    for candidate in /dev/dri/renderD*; do
+        [[ -c "$candidate" && -r "$candidate" && -w "$candidate" ]] || continue
+        [[ $(cat "/sys/class/drm/${candidate##*/}/device/vendor") == 0x1002 ]] || continue
+        render=$candidate
+        break
+    done
+    [[ -n "$render" ]] || die 'no accessible AMD render node'
+    number=$(cat "/sys/class/drm/${render##*/}/dev")
+    char_dir=$(realpath -e "/sys/dev/char/$number")
+    pci_dir=$(realpath -e "$char_dir/device")
+    args+=(--ro-bind "$XDG_RUNTIME_DIR/$display" /session/wayland
+           --setenv WAYLAND_DISPLAY wayland --dev-bind "$render" "$render"
+           --ro-bind "$pci_dir" "$pci_dir" --dir /sys/dev/char
+           --symlink "$char_dir" "/sys/dev/char/$number"
+           --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/radeon_icd.json)
+fi
+
+# Drop inherited descriptors so the workload cannot reuse a host socket or file.
+exec /usr/bin/flock -n -E 75 "$base/state/launcher.lock" /usr/bin/python3 -IS -c '
+import os, sys
+os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+os.execv(sys.argv[1], sys.argv[1:])
+' /usr/bin/bwrap "${args[@]}" -- /usr/bin/bash -euc '
+    mode=$1
+    if [[ "$mode" == --check ]]; then
+        python3 -IS -c "
+import errno, os, socket, sys
+assert {n for _, n in socket.if_nameindex()} == {\"lo\"}
+assert not os.path.exists(\"/run/user\")
+assert not os.path.exists(sys.argv[1])
+assert os.statvfs(\"/app\").f_flag & os.ST_RDONLY
+assert (os.statvfs(\"/state\").f_flag & os.ST_RDONLY) == 0
+with socket.socket() as sock:
+    sock.settimeout(1)
+    assert sock.connect_ex((\"192.0.2.1\", 443)) == errno.ENETUNREACH
+print(\"Offline namespace and mount checks passed\")
+" "$2"
+    fi
+    if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
+        wine wineboot -u
+        wineserver -w
+        [[ -f "$WINEPREFIX/system.reg" ]]
+    fi
+    mkdir -p /state/{cache,data,mesa-cache,vkd3d-cache}
+    if [[ -d /fsr4 ]]; then
+        install -m 644 /fsr4/{amdxc64,amdxcffx64}.dll "$WINEPREFIX/drive_c/windows/system32/"
+    fi
+    if [[ "$mode" != --check ]]; then
+        test -r /game/game_scarlett_master.exe
+        python3 -IS -c "import os; assert os.statvfs(\"/game\").f_flag & os.ST_RDONLY"
+    fi
+    case "$mode" in
+        --check)
+            wine /app/larp.exe --version
+            exec wine /app/larp.exe config
+            ;;
+        --probe) exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" ;;
+        --play) exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" --execute ;;
+    esac
+' cnf-offline "$mode" "$HOME" </dev/null

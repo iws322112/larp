@@ -1,3 +1,23 @@
 /target
 **/*.rs.bk
 
+# Prevent accidental commits of game, Windows, driver, or local runtime files
+*.exe
+*.dll
+# The patched vkd3d-proton build linux/run.sh installs on AMD (docs/linux.md).
+!linux/vkd3d-proton/*.dll
+*.rpf
+*.xvd
+*.dxil
+*.log
+*.cab
+*.msi
+.xwin-cache/
+linux.env
+*.local.env
+
+# Local devenv / direnv state
+.devenv*
+.direnv/
+devenv.local.nix
+devenv.local.yaml

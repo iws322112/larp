@@ -9,6 +9,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **HID gamepad keyboards (`LARP_CONTROLS=mnk`):** Keyboards that expose an analog/gamepad HID interface (for example, QMK/VIA boards such as the Keychron V6) can trip `LARP_CONTROLS=auto` into controller-only mode and block keyboard, mouse, and `F9`. Set `LARP_CONTROLS=mnk` to keep keyboard, Raw Input mouse, and connected gamepads active at the same time.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -61,6 +62,17 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (hex RGB color, or `'off'` to turn off the LED bar)
    - `$env:LARP_DS_TRIGGER_RUMBLE = '1'` (mirrors game rumble motors onto adaptive triggers)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+   - Linux / Proton direct-HID & DualSense speaker options: see below.
+
+### Linux / Proton (`Z:\dev\hidrawN` & USB Haptics)
+When running under Wine/Proton via [linux/run.sh](../linux/run.sh), `larp.exe` reads DualSense and DualShock 4 controllers directly from `Z:\dev\hidrawN` (`LARP_SONY_PAD=1` by default) to prevent SDL/XInput conflicts while keeping rumble, lightbar, adaptive triggers, 4-channel 48 kHz USB audio haptics, and the DualSense internal speaker synchronized:
+- **`LARP_SONY_PAD=0`**: fall back to SDL3/XInput instead of direct `hidraw`.
+- **`LARP_HAPTICS_GAIN_DB=8.0` / `LARP_DUALSENSE_RUMBLE=0|1`**: tune 4-channel USB audio haptics or toggle HID rumble motors.
+- **`LARP_RUMBLE_GAIN=1`**: scale the motor strength, `0.5` to `8`.
+- **PS5 parity**: while a DualSense is the active pad, R2 gets the PS5 build's notch at 70% of the pull in vehicles, and a single rumble strength is split between the motors with the PS5 build's curve. Other pads keep the Xbox behaviour.
+- **`LARP_SPEAKER=0|1` / `LARP_SPEAKER_GAIN_DB=10` / `LARP_SPEAKER_SCANNER=0|1`**: route controller-speaker audio (phone, GPS, cop radio) to the DualSense USB speaker and adjust gain live in `F10`. The DualSense must be on USB when the game starts; otherwise that audio stays on the main output.
+- **`LARP_DUALSENSE_ICONS_PATH=<dir>`**: point to a folder containing `platform.ttpf` and/or `platform_ps5.input_icons.gfx` for full controller artwork/icon replacement.
+- **`SDL_JOYSTICK_DISABLE_UDEV=1`**: automatically exported by `linux/run.sh` inside `unshare` netns so controllers woken or plugged in mid-game stay visible. See [docs/linux.md](linux.md) for setup details.
 
 ---
 

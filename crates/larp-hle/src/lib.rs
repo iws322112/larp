@@ -51,6 +51,7 @@ pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
@@ -59,6 +60,7 @@ pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
+pub use larp_gpu::name_build;
 pub use larp_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use larp_gpu::tableslots;

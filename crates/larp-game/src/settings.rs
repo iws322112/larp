@@ -41,6 +41,17 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// RenoDX HDR tonemapper mode (`larp_gpu::renodx`): 0 off, 1 RenoDRT, 2 DICE, 3 Hermite.
+    RenoDx,
+    RenoDxPeak,
+    RenoDxPaperWhite,
+    RenoDxExposure,
+    RenoDxContrast,
+    RenoDxShadows,
+    RenoDxHighlights,
+    RenoDxSaturation,
+    RenoDxBlowout,
+    RenoDxFlare,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -49,6 +60,10 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The gain of the controller-speaker sounds on a DualSense's speaker,
+    /// in dB on top of the title's mix (`larp_loader::haptics`
+    /// `ask_speaker_gain`).
+    SpeakerGain,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -75,10 +90,21 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::RenoDx => Some("off"),
+            Target::RenoDxPeak => Some("auto"),
+            Target::RenoDxPaperWhite => Some("203 nits"),
+            Target::RenoDxExposure => Some("0.0 EV"),
+            Target::RenoDxContrast => Some("1.0"),
+            Target::RenoDxShadows => Some("1.0"),
+            Target::RenoDxHighlights => Some("1.0"),
+            Target::RenoDxSaturation => Some("1.0"),
+            Target::RenoDxBlowout => Some("0.25"),
+            Target::RenoDxFlare => Some("0.0"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::SpeakerGain => Some("10 dB"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -95,9 +121,20 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
+            | Target::RenoDxExposure
+            | Target::RenoDxContrast
+            | Target::RenoDxShadows
+            | Target::RenoDxHighlights
+            | Target::RenoDxSaturation
+            | Target::RenoDxBlowout
+            | Target::RenoDxFlare
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::SpeakerGain
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => false,
@@ -206,8 +243,8 @@ const fn untested(
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and the
+/// title's HDR calibration fields.
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -261,7 +298,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -337,6 +374,188 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "renodx",
+        page: Page::Picture,
+        label: "RenoDX HDR",
+        about: "RenoDX HDR tone mapper on HDR10 displays (RenoDRT, DICE, or Hermite).",
+        target: Target::RenoDx,
+        choices: &[
+            c("off", 0.0),
+            c("renodrt", 1.0),
+            c("dice", 2.0),
+            c("hermite", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX"),
+    },
+    Setting {
+        key: "renodx_peak",
+        page: Page::Picture,
+        label: "RenoDX Peak",
+        about: "RenoDX peak display brightness in nits (auto uses LARP_HDR_MAX_NITS).",
+        target: Target::RenoDxPeak,
+        choices: &[
+            c("auto", 0.0),
+            c("400", 400.0),
+            c("600", 600.0),
+            c("1000", 1000.0),
+            c("1200", 1200.0),
+            c("1400", 1400.0),
+            c("1600", 1600.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_PEAK"),
+    },
+    Setting {
+        key: "renodx_paper_white",
+        page: Page::Picture,
+        label: "RenoDX Paper White",
+        about: "RenoDX diffuse white reference level in nits.",
+        target: Target::RenoDxPaperWhite,
+        choices: &[
+            c("100", 100.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_PAPER_WHITE"),
+    },
+    Setting {
+        key: "renodx_exposure",
+        page: Page::Picture,
+        label: "RenoDX Exposure",
+        about: "RenoDX mid-tone exposure adjustment in EV.",
+        target: Target::RenoDxExposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.5", -0.5),
+            c("0.0", 0.0),
+            c("+0.5", 0.5),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_EXPOSURE"),
+    },
+    Setting {
+        key: "renodx_contrast",
+        page: Page::Picture,
+        label: "RenoDX Contrast",
+        about: "RenoDX tone curve contrast multiplier.",
+        target: Target::RenoDxContrast,
+        choices: &[
+            c("0.70", 0.7),
+            c("0.85", 0.85),
+            c("0.95", 0.95),
+            c("1.00", 1.0),
+            c("1.05", 1.05),
+            c("1.15", 1.15),
+            c("1.25", 1.25),
+            c("1.40", 1.4),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_CONTRAST"),
+    },
+    Setting {
+        key: "renodx_shadows",
+        page: Page::Picture,
+        label: "RenoDX Shadows",
+        about: "RenoDX shadow toe adjustment.",
+        target: Target::RenoDxShadows,
+        choices: &[
+            c("0.70", 0.7),
+            c("0.85", 0.85),
+            c("0.95", 0.95),
+            c("1.00", 1.0),
+            c("1.05", 1.05),
+            c("1.15", 1.15),
+            c("1.25", 1.25),
+            c("1.40", 1.4),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_SHADOWS"),
+    },
+    Setting {
+        key: "renodx_highlights",
+        page: Page::Picture,
+        label: "RenoDX Highlights",
+        about: "RenoDX highlight roll-off strength.",
+        target: Target::RenoDxHighlights,
+        choices: &[
+            c("0.70", 0.7),
+            c("0.85", 0.85),
+            c("0.95", 0.95),
+            c("1.00", 1.0),
+            c("1.05", 1.05),
+            c("1.15", 1.15),
+            c("1.25", 1.25),
+            c("1.40", 1.4),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_HIGHLIGHTS"),
+    },
+    Setting {
+        key: "renodx_saturation",
+        page: Page::Picture,
+        label: "RenoDX Saturation",
+        about: "RenoDX colour saturation multiplier.",
+        target: Target::RenoDxSaturation,
+        choices: &[
+            c("0.50", 0.5),
+            c("0.75", 0.75),
+            c("0.90", 0.9),
+            c("1.00", 1.0),
+            c("1.10", 1.1),
+            c("1.25", 1.25),
+            c("1.50", 1.5),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_SATURATION"),
+    },
+    Setting {
+        key: "renodx_blowout",
+        page: Page::Picture,
+        label: "RenoDX Blowout",
+        about: "RenoDX highlight desaturation/blowout restoration.",
+        target: Target::RenoDxBlowout,
+        choices: &[
+            c("0.00", 0.0),
+            c("0.10", 0.1),
+            c("0.25", 0.25),
+            c("0.50", 0.5),
+            c("0.75", 0.75),
+            c("1.00", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_BLOWOUT"),
+    },
+    Setting {
+        key: "renodx_flare",
+        page: Page::Picture,
+        label: "RenoDX Flare",
+        about: "RenoDX RenoDRT flare/shadow floor lift.",
+        target: Target::RenoDxFlare,
+        choices: &[
+            c("0.00", 0.0),
+            c("0.05", 0.05),
+            c("0.10", 0.1),
+            c("0.15", 0.15),
+            c("0.20", 0.2),
+            c("0.25", 0.25),
+        ],
+        when: When::Now,
+        env: Some("LARP_RENODX_FLARE"),
     },
     Setting {
         key: "frame_generation",
@@ -494,6 +713,27 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "speaker_gain",
+        page: Page::Picture,
+        label: "Controller speaker volume",
+        about: "How loud the controller-speaker sounds (phone, GPS, radio) play on a DualSense's speaker: a gain in dB on top of the title's own volume. A DualSense on USB.",
+        target: Target::SpeakerGain,
+        choices: &[
+            c("0 dB", 0.0),
+            c("4 dB", 4.0),
+            c("8 dB", 8.0),
+            c("10 dB", 10.0),
+            c("12 dB", 12.0),
+            c("14 dB", 14.0),
+            c("16 dB", 16.0),
+            c("18 dB", 18.0),
+            c("20 dB", 20.0),
+            c("24 dB", 24.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SPEAKER_GAIN_DB"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

@@ -1,5 +1,6 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+//! SDK's runtime (`src/agility.rs`), keeps the build's stamp in the file,
+//! and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
@@ -21,6 +22,15 @@
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
+//!
+//! It also records what the program is built from (`src/stamp.rs`), in
+//! `LARP_BUILD_STAMP`: the commit checked out, followed by `-dirty` when
+//! the source differs from that commit, or `unknown` outside a git
+//! checkout. `LARP_BUILD` is the same with the commit cut short. Source here is what [`SOURCE`] names, so an edited README
+//! does not make a build dirty; `linux/run.sh` applies the same rule
+//! to the checkout when it compares the two. For the stamp to follow the
+//! source, the script also runs again when any of that source changes and
+//! when the checkout moves to another commit.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,8 +46,64 @@ fn main() {
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // Nothing in the program reads the stamp `linux/run.sh` looks
+        // for (`src/stamp.rs`), and the linker drops what nothing reads.
+        println!("cargo:rustc-link-arg-bins=/INCLUDE:LARP_BUILD_STAMP");
     }
+    stamp();
     replacements();
+}
+
+/// What the program is built from, relative to the repository's root.
+/// `linux/run.sh` (`SOURCE_PATHS`) has the same list.
+const SOURCE: [&str; 7] = ["apps", "crates", "shaders", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo"];
+
+fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    let run = Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    run.status.success().then(|| String::from_utf8_lossy(&run.stdout).trim_end().to_string())
+}
+
+/// The commit and state of the checkout this is built in; `None` when the
+/// source is not a git checkout of its own (an unpacked archive, also one
+/// unpacked inside some other repository), or git is not installed.
+fn checkout(repo: &Path) -> Option<String> {
+    let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
+    if top.canonicalize().ok()? != repo.canonicalize().ok()? {
+        return None;
+    }
+    let commit = git(repo, &["rev-parse", "--verify", "HEAD"])?;
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Without the optional locks, so that asking never rewrites the index.
+    let mut status = vec!["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--"];
+    status.extend(SOURCE);
+    let dirty = !git(repo, &status)?.is_empty();
+    // HEAD names the branch, and its log grows with every commit made or
+    // checked out. Where no log is kept, the index stands in: a commit
+    // or a checkout rewrites it.
+    let git_path = |file: &str| {
+        git(repo, &["rev-parse", "--path-format=absolute", "--git-path", file]).filter(|path| Path::new(path).exists())
+    };
+    for path in [git_path("HEAD"), git_path("logs/HEAD").or_else(|| git_path("index"))].into_iter().flatten() {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    Some(if dirty { format!("{commit}-dirty") } else { commit })
+}
+
+fn stamp() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    for path in SOURCE {
+        println!("cargo:rerun-if-changed={}", repo.join(path).display());
+    }
+    let stamp = checkout(&repo).unwrap_or_else(|| "unknown".to_string());
+    // The same with the commit cut to the seven digits git shows.
+    let short = match stamp.split_at_checked(40) {
+        Some((commit, state)) => format!("{}{state}", &commit[..7]),
+        None => stamp.clone(),
+    };
+    println!("cargo:rustc-env=LARP_BUILD={short}");
+    println!("cargo:rustc-env=LARP_BUILD_STAMP={stamp}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -93,10 +159,15 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if let Some(size) = heap_size {
+        // The bundled DXIL validator supports metadata through 1.9.
+        command.args(["-validator-version", "1.9"]).arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -149,12 +220,20 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
+            if wide && !uses_layout {
+                continue;
+            }
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

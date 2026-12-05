@@ -9581,6 +9581,7 @@ impl HostList {
         }
         if crate::copyback::writes(legal) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            crate::copyback::buffers::note_phone_photo(resource, copy);
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
@@ -11565,7 +11566,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -11818,6 +11819,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    scrgb: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -11918,6 +11920,16 @@ impl Plots {
             self.last[i] = 0;
         }
     }
+}
+
+/// The build of the program, for the window's caption ([`name_build`]).
+static BUILD: OnceLock<&'static str> = OnceLock::new();
+
+/// Names the build that runs, which the caption then shows after `larp`:
+/// what a window on the screen is can be read off it. The front end knows
+/// the name (`apps/larp` `stamp.rs`); set before the title starts.
+pub fn name_build(build: &'static str) {
+    let _ = BUILD.set(build);
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -12312,7 +12324,8 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let build = BUILD.get().map(|build| format!(" ({build})")).unwrap_or_default();
+        let text = format!(" | larp{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -12354,15 +12367,23 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        pq: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let Some(source_format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        if pq && !crate::hdr::Encoding::Pq.valid_base(source_format.0) {
+            if frame.is_power_of_two() {
+                tracing::warn!(frame, format = source_format.0, "HDR scene does not have a 10-bit source");
+            }
+            return None;
+        }
+        let format = if pq { DXGI_FORMAT_R16G16B16A16_FLOAT } else { source_format };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
@@ -12384,7 +12405,7 @@ impl Host {
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
+        let whole = !pq && own == (width, height)
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
@@ -12424,6 +12445,7 @@ impl Host {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    p.scrgb = false;
                     tracing::info!(
                         width,
                         height,
@@ -12439,6 +12461,28 @@ impl Host {
                 }
             }
         }
+        if p.scrgb != pq {
+            let space = if pq {
+                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            };
+            // SAFETY: the live swap chain supports color-space queries.
+            let applied = unsafe {
+                p.swap_chain.CheckColorSpaceSupport(space).is_ok_and(|flags| {
+                    flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+                }) && p.swap_chain.SetColorSpace1(space).is_ok()
+            };
+            if !applied {
+                if frame.is_power_of_two() {
+                    tracing::warn!(frame, space = space.0, "swap chain: color space unavailable");
+                }
+                return None;
+            }
+            p.scrgb = pq;
+            crate::hdr::set_scrgb_active(pq);
+            tracing::info!(width, height, format = format.0, space = space.0, "swap chain: color space applied");
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -12446,7 +12490,7 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
+        if !streamline && !pq
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -12506,10 +12550,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, source_format, false, pq);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, pq);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -12662,16 +12706,26 @@ impl Host {
                 .to_ascii_lowercase();
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    BORDERLESS_PENDING.store(true, Ordering::Release);
+                    match PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
+                        WPARAM(WM_APP_BORDERLESS_MAGIC),
+                        LPARAM(0),
+                    ) {
+                        Ok(()) => tracing::info!(
+                            mode = %display_mode,
+                            "display mode: borderless fullscreen queued on window thread"
+                        ),
+                        Err(e) => {
+                            BORDERLESS_PENDING.store(false, Ordering::Release);
+                            tracing::warn!(
+                                mode = %display_mode,
+                                error = %e,
+                                "display mode: borderless fullscreen not queued; the window stays as it is (Alt+Enter switches it)"
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -12690,6 +12744,7 @@ impl Host {
                 width,
                 height,
                 format,
+                scrgb: false,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -12701,7 +12756,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -13452,20 +13507,44 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Private message ID (`WM_APP + 0x4C`, inside `0x8000..=0xBFFF`) posted from
+/// the render thread to switch `hwnd` to borderless fullscreen on its own Win32
+/// message-loop thread.
+///
+/// Deferring through `PostMessageW` avoids cross-thread `SendMessage` deadlocks
+/// under Wine/Windows at startup (at the trade-off that initial frames may briefly
+/// appear framed until the window thread pumps messages). Pairing the message ID
+/// with [`WM_APP_BORDERLESS_MAGIC`] and the one-shot [`BORDERLESS_PENDING`] flag
+/// prevents consuming an unrelated `WM_APP + n` message belonging to the title.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+
+/// Magic `wparam` paired with [`WM_APP_BORDERLESS`] and [`BORDERLESS_PENDING`]
+/// so an unrelated `WM_APP + 0x4C` posted by the title passes through to its
+/// own window procedure untouched.
+const WM_APP_BORDERLESS_MAGIC: usize = 0x4C41_5250;
+
+static BORDERLESS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn take_startup_borderless(hwnd: usize, message: u32, wparam: usize) -> bool {
+    message == WM_APP_BORDERLESS
+        && wparam == WM_APP_BORDERLESS_MAGIC
+        && hwnd != 0
+        && hwnd == SHOWN_IN.load(Ordering::Acquire)
+        && BORDERLESS_PENDING.swap(false, Ordering::AcqRel)
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
+/// ours), before anything else sees `message`: true if it is Alt+Enter or
+/// the deferred startup borderless message in the window the picture is
+/// shown in, which then goes no further. The key
 /// switches that window between how it was and a borderless window over
 /// its monitor ([`switch_borderless`]). The swap chain is not touched: its
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
-
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
+    if take_startup_borderless(hwnd as usize, message, wparam) {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
         }
@@ -13612,5 +13691,50 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BORDERLESS_PENDING, SHOWN_IN, WM_APP_BORDERLESS, WM_APP_BORDERLESS_MAGIC,
+        take_startup_borderless,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn startup_borderless_requires_magic_and_fires_once() {
+        const TARGET_HWND: usize = 0x1234_5678;
+        const OTHER_HWND: usize = 0x8765_4321;
+
+        SHOWN_IN.store(TARGET_HWND, Ordering::Release);
+        BORDERLESS_PENDING.store(true, Ordering::Release);
+
+        // Title collision on WM_APP_BORDERLESS without our magic wparam passes through.
+        assert!(!take_startup_borderless(TARGET_HWND, WM_APP_BORDERLESS, 0));
+        assert!(BORDERLESS_PENDING.load(Ordering::Acquire));
+
+        // Message addressed to another window passes through.
+        assert!(!take_startup_borderless(
+            OTHER_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+        assert!(BORDERLESS_PENDING.load(Ordering::Acquire));
+
+        // Matching window, message, and magic consumes the one-shot startup request once.
+        assert!(take_startup_borderless(
+            TARGET_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+        assert!(!BORDERLESS_PENDING.load(Ordering::Acquire));
+        assert!(!take_startup_borderless(
+            TARGET_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+
+        SHOWN_IN.store(0, Ordering::Release);
     }
 }
