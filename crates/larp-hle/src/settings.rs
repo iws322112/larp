@@ -472,6 +472,13 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Whether the title's own renderer was explicitly set to full resolution.
+pub fn native_title_scale() -> bool {
+    state().as_ref().is_some_and(|s| {
+        s.opts.iter().any(|o| o.def.key == "scaling_mode" && o.written() == Some(0.0))
+    })
+}
+
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

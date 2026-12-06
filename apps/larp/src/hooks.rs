@@ -1682,6 +1682,41 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
 }
 
 /// The FidelityFX object's render size as it was.
+static OWN_RENDER_SCALE: AtomicUsize = AtomicUsize::new(0);
+
+/// Applies explicit 1/1 after the title fills in the console's two-thirds
+/// scale. The title still handles its temporal anti-aliasing and resets.
+extern "system" fn own_render_scale(upscaler: *mut u8) {
+    // SAFETY: the installed detour's original, with the title's arguments.
+    let original: extern "system" fn(*mut u8) =
+        unsafe { std::mem::transmute(OWN_RENDER_SCALE.load(Ordering::Acquire)) };
+    original(upscaler);
+    if larp_hle::settings::native_title_scale() {
+        // SAFETY: the original initialises these floats on this object,
+        // before any of the render-size methods read them.
+        unsafe {
+            upscaler.add(0x90).cast::<f32>().write(1.0);
+            upscaler.add(0x94).cast::<f32>().write(1.0);
+        }
+    }
+}
+
+pub(crate) fn native_render_scale(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    let f = &mode.own_scale;
+    // SAFETY: this exact title is mapped and its code is still idle.
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            own_render_scale as *const () as usize,
+            &OWN_RENDER_SCALE,
+        )
+    } {
+        tracing::warn!("title's native render scale could not be hooked: {e}");
+    }
+}
+
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// The frame reset's callback that sets the sizes, as it was.
