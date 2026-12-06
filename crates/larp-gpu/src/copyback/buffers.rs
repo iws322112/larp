@@ -65,8 +65,10 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+#[cfg(feature = "diagnostics")]
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
@@ -293,9 +295,11 @@ pub(crate) struct Kept {
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
+    #[cfg(feature = "diagnostics")]
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
+    #[cfg(feature = "diagnostics")]
     ran_sent: AtomicU64,
     /// Optional title-memory landing for textures read directly by address
     /// without a Map or title hook (phone-camera 960x536 linear RGBA8).
@@ -338,6 +342,8 @@ struct Kepts {
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+/// Published under the write lock at each insertion and removal.
+static KEPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -408,7 +414,9 @@ fn add(i: usize, n: u64) {
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
-    if let Some(k) = kept().by_resource.get(&resource) {
+    if KEPT_COUNT.load(Ordering::Acquire) != 0
+        && let Some(k) = kept().by_resource.get(&resource)
+    {
         if k.data == 0 {
             return Err("texture lands directly into title memory");
         }
@@ -471,7 +479,9 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
         data: 0,
         size: total,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         land: Some(land),
         #[cfg(feature = "diagnostics")]
@@ -482,6 +492,7 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
         return;
     }
     kepts.by_resource.insert(resource, k);
+    KEPT_COUNT.store(kepts.by_resource.len(), Ordering::Release);
     drop(kepts);
     add(ASKED + Case::PhonePhoto as usize, 1);
     add(MADE_BY + Case::PhonePhoto as usize, 1);
@@ -615,7 +626,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         land: None,
         #[cfg(feature = "diagnostics")]
@@ -637,6 +650,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             return Ok(other_data);
         }
         kepts.by_resource.insert(resource, k.clone());
+        KEPT_COUNT.store(kepts.by_resource.len(), Ordering::Release);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
@@ -658,7 +672,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
+    if KEPT_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
     let k = {
@@ -671,6 +685,7 @@ pub(crate) fn forget(resource: usize) {
             kepts.by_data.remove(&k.data);
         }
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        KEPT_COUNT.store(kepts.by_resource.len(), Ordering::Release);
         k
     };
     if let Some(land) = &k.land {
@@ -687,6 +702,9 @@ pub(crate) fn forget(resource: usize) {
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<CopyItem> {
+    if KEPT_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut raw: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
@@ -758,17 +776,21 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[CopyItem]) {
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[CopyItem], frame: u64) {
+pub(super) fn sent(work: &[CopyItem], _frame: u64) {
     for item in work {
         add(COPIES_BY + item.kept.case as usize, 1);
         add(COPY_BYTES_BY + item.kept.case as usize, item.kept.size);
-        item.kept.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        #[cfg(feature = "diagnostics")]
+        item.kept.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(_frame);
     }
 }
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: Vec<CopyItem>) {
+    if work.is_empty() {
+        return;
+    }
     add(NOT_RECORDED, work.len() as u64);
     let mut to_requeue = Vec::new();
     for item in work {
@@ -791,6 +813,7 @@ pub(super) fn not_recorded(work: Vec<CopyItem>) {
 /// and for phone-camera photo targets landed into title memory so the
 /// title's CPU JPEG encoder sees the drawn image.
 pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
+    #[cfg(feature = "diagnostics")]
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     if let Some(land) = &k.land {
         if let Some(src_data) = slot.as_ref().map(|b| b.data).or((k.data != 0).then_some(k.data)) {
@@ -815,6 +838,7 @@ pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
     } else if let Some(block) = slot {
         release(block);
     }
+    #[cfg(feature = "diagnostics")]
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
