@@ -185,6 +185,15 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+fn parallel_jobs() -> usize {
+    if let Ok(val) = std::env::var("LARP_DXC_JOBS")
+        && let Ok(n) = val.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -193,6 +202,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -242,27 +252,40 @@ fn replacements() {
     }
     if !jobs.is_empty() {
         let compiler = dxc();
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)).min(jobs.len());
-        let next = AtomicUsize::new(0);
-        let compile_failed = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size)) = jobs.get(index) else {
-                            break;
-                        };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size) {
-                            compile_failed.lock().unwrap().push((index, e));
-                        }
-                    }
-                });
+        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
+        // serialized so peak compiler RAM never stacks across parallel workers (#249).
+        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size) {
+                failed.push(e);
             }
-        });
-        let mut compile_failed = compile_failed.into_inner().unwrap();
-        compile_failed.sort_by_key(|(index, _)| *index);
-        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        }
+        if !parallel_jobs_list.is_empty() {
+            let workers = parallel_jobs().min(parallel_jobs_list.len());
+            let next = AtomicUsize::new(0);
+            let compile_failed = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(from, ref to, profile, heap_size)) = parallel_jobs_list.get(index) else {
+                                break;
+                            };
+                            if let Err(e) = compile(&compiler, from, to, profile, heap_size) {
+                                compile_failed.lock().unwrap().push((index, e));
+                            }
+                        }
+                    });
+                }
+            });
+            let mut compile_failed = compile_failed.into_inner().unwrap();
+            compile_failed.sort_by_key(|(index, _)| *index);
+            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
