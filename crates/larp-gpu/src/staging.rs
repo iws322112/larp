@@ -76,6 +76,11 @@ pub(crate) struct Staging {
 // free-threaded.
 unsafe impl Send for Staging {}
 
+fn piece_len(len: u64) -> u64 {
+    let len = len.max(1);
+    if crate::perf_flags::opt_async_copy() { len } else { len.next_multiple_of(16) }
+}
+
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
@@ -93,7 +98,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = piece_len(len);
         let need_new = self
             .current
             .is_none_or(|i| self.arenas[i].as_ref().is_none_or(|a| a.used + piece > ARENA));
@@ -148,7 +153,7 @@ impl Staging {
             }
         };
         self.current = Some(i);
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = piece_len(len);
         Ok(self.cut_current(piece))
     }
 
@@ -192,7 +197,25 @@ impl Staging {
         }
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
+    /// Extends the previous cut from `arena` in-place by `len` bytes if
+    /// `arena` is still the current arena, its cursor is at `expected_offset`,
+    /// and it has room for `len` more bytes. Does not increment `waiting`
+    /// because the caller coalesces this write into the existing queued copy.
+    pub(crate) fn extend_current(&mut self, arena: usize, expected_offset: u64, len: u64) -> Option<*mut u8> {
+        if len == 0 || len > ARENA_PIECE_MOST || self.current != Some(arena) {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena)?.as_mut()?;
+        if a.used != expected_offset || a.used + len > ARENA {
+            return None;
+        }
+        let at = a.used;
+        a.used += len;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        Some(unsafe { a.data.add(at as usize) })
+    }
+
+    /// A piece of `piece` bytes from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");

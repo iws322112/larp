@@ -228,6 +228,9 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    if let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|h| h.upscaler_mode) {
+        crate::hooks::native_render_scale(image.base(), &mode);
+    }
     dlss(&hash, &image)?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
