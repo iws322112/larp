@@ -82,6 +82,7 @@ if [[ "$mode" == --play ]]; then
     args+=(--ro-bind "$audio_socket" /session/pulse/native
            --setenv PULSE_SERVER unix:/session/pulse/native
            --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
+           --setenv LARP_DISPLAY_MODE borderless --setenv LARP_BORDERLESS_EXACT 1
            --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
            --setenv LARP_WINE_NO_SPARSE 0)
     if (( ! pr185 )); then
