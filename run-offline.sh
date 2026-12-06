@@ -81,7 +81,6 @@ if [[ "$mode" == --play ]]; then
     # The title requires a Wine playback device when it enters its first menu.
     args+=(--ro-bind "$audio_socket" /session/pulse/native
            --setenv PULSE_SERVER unix:/session/pulse/native
-           --setenv LARP_FRAME_RATE 240 --setenv VKD3D_FRAME_RATE 240
            --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
            --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
            --setenv LARP_WINE_NO_SPARSE 0)
