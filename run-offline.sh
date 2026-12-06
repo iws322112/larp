@@ -98,15 +98,29 @@ if [[ "$mode" == --play ]]; then
         args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
                --setenv FSR4_UPGRADE 1)
     fi
-    pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || pad=
-    if [[ "$pad" =~ ^/dev/input/event[0-9]+$ && -c "$pad" && -r "$pad" ]] &&
-        props=$(udevadm info --query=property --name="$pad"); then
+    local_pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || local_pad=
+    pads=()
+    for pad in /dev/input/event*; do
+        [[ "$pad" =~ ^/dev/input/event[0-9]+$ && -c "$pad" && -r "$pad" ]] || continue
+        if [[ "$pad" != "$local_pad" ]]; then
+            # Sunshine's libvirtualhid gamepads get new event numbers on reconnect.
+            device="/sys/class/input/${pad##*/}/device"
+            IFS= read -r identity 2>/dev/null < "$device/uniq" || continue
+            IFS= read -r physical 2>/dev/null < "$device/phys" || continue
+            [[ "$identity" =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{4}/sunshine-gamepad-[0-9]+$ &&
+               "$physical" == libvirtualhid/uhid/* ]] || continue
+        fi
+        props=$(udevadm info --query=property --name="$pad" 2>/dev/null) || continue
         if [[ $'\n'$props$'\n' == *$'\nID_INPUT_JOYSTICK=1\n'* &&
               $'\n'$props$'\n' != *$'\nID_INPUT_KEYBOARD=1\n'* &&
               $'\n'$props$'\n' != *$'\nID_INPUT_MOUSE=1\n'* ]]; then
-            args+=(--dev-bind "$pad" "$pad" --setenv SDL_JOYSTICK_DISABLE_UDEV 1
-                   --setenv SDL_JOYSTICK_DEVICE "$pad")
+            pads+=("$pad")
+            args+=(--dev-bind "$pad" "$pad")
         fi
+    done
+    if (( ${#pads[@]} )); then
+        pad_devices=$(IFS=,; printf '%s' "${pads[*]}")
+        args+=(--setenv SDL_JOYSTICK_DISABLE_UDEV 1 --setenv SDL_JOYSTICK_DEVICE "$pad_devices")
     fi
     render=
     for candidate in /dev/dri/renderD*; do
