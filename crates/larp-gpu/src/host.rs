@@ -16676,7 +16676,7 @@ pub(crate) mod pix_test_support {
 }
 
 #[cfg(test)]
-mod borderless_tests {
+mod startup_borderless_tests {
     use super::{
         BORDERLESS_PENDING, SHOWN_IN, WM_APP_BORDERLESS, WM_APP_BORDERLESS_MAGIC,
         take_startup_borderless,
