@@ -40,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -92,15 +92,12 @@ enum Scope<'a> {
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
-type DiskIndex = Mutex<Option<HashSet<[u8; 32]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
-    /// Keys read once from this store's directory, updated by reads and writes.
-    disk_index: Arc<DiskIndex>,
 }
 
 impl Store {
@@ -116,20 +113,16 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), disk_index: Arc::default() }
+        Self { entries, pending: Arc::default() }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        let Some(dir) = &self.entries else { return false };
-        let Some(key) = key_of(name) else {
-            return std::fs::metadata(path_of(dir, name))
-                .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
-        };
-        let mut index = self.disk_index.lock().unwrap_or_else(|e| e.into_inner());
-        index.get_or_insert_with(|| scan_dir(dir)).contains(&key)
+        self.entries.as_ref().is_some_and(|dir| {
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        })
     }
 }
 
@@ -401,6 +394,9 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// This thread is making a pipeline a title thread waited for
+    /// ([`in_play`]).
+    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -423,57 +419,33 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-fn key_of(name: &str) -> Option<[u8; 32]> {
-    name.as_bytes().try_into().ok()
+/// Runs `f` counting the pipelines it creates as in play: made by a title
+/// thread that waited for them ([`super::make::wait_for`]).
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the thread's earlier state back, also if `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_PLAY_NOW.with(|now| now.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
+    f()
 }
 
-fn scan_dir(dir: &Path) -> HashSet<[u8; 32]> {
-    let mut keys = HashSet::new();
-    let Ok(subdirs) = std::fs::read_dir(dir) else {
-        return keys;
+/// Counts a creation towards the in-play split when this thread is in
+/// [`in_play`]: with its blob or compiled without one, and the time in the
+/// driver's creation call.
+fn note_in_play(from_blob: bool, driver: Duration) {
+    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return;
+    }
+    let counts = if from_blob {
+        &COUNTS.in_play_from_blob
+    } else {
+        &COUNTS.in_play_compiled
     };
-    for subdir in subdirs.flatten() {
-        let prefix = subdir.file_name();
-        let Some(prefix) = prefix.to_str() else { continue };
-        let prefix = prefix.as_bytes();
-        if prefix.len() != 2 || !prefix.iter().all(u8::is_ascii_hexdigit) {
-            continue;
-        }
-        if !subdir.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(subdir.path()) else {
-            continue;
-        };
-        for entry in files.flatten() {
-            let rest = entry.file_name();
-            let Some(rest) = rest.to_str() else { continue };
-            let rest = rest.as_bytes();
-            if rest.len() != 30 || !rest.iter().all(u8::is_ascii_hexdigit) {
-                continue;
-            }
-            if !entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
-                continue;
-            }
-            let mut key = [0u8; 32];
-            key[..2].copy_from_slice(prefix);
-            key[2..].copy_from_slice(rest);
-            keys.insert(key);
-        }
-    }
-    keys
-}
-
-fn update_index(index: &DiskIndex, name: &str, present: bool) {
-    let Some(key) = key_of(name) else { return };
-    let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(keys) = index.as_mut() {
-        if present {
-            keys.insert(key);
-        } else {
-            keys.remove(&key);
-        }
-    }
+    counts.add(driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -507,7 +479,6 @@ fn read(store: &Store, name: &str) -> Found {
         }
     };
     COUNTS.read.add(began.elapsed());
-    update_index(&store.disk_index, name, matches!(&found, Found::Blob(_)));
     found
 }
 
@@ -561,6 +532,10 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
+    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// blob, and compiled without one.
+    in_play_from_blob: Timed,
+    in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
     /// pipeline kept alive holds on the host's side is about its blob.
     blob_bytes: [AtomicU64; 3],
@@ -580,8 +555,29 @@ static COUNTS: Counts = Counts {
     read: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
+    in_play_from_blob: Timed::new(),
+    in_play_compiled: Timed::new(),
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
+
+/// In-play creations of one kind (with a blob or compiled without one), with
+/// the time in the driver's creation call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InPlay {
+    pub(crate) n: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) longest_ms: f64,
+}
+
+/// In-play creations from their blob and compiled without one ([`in_play`]).
+pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
+    let one = |timed: &Timed| InPlay {
+        n: timed.n(),
+        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
+        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
+    };
+    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -623,7 +619,9 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let driver = created.elapsed();
+                    COUNTS.with_blob[kind].add(driver);
+                    note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -668,7 +666,9 @@ fn pipeline_in<T>(
         let _call = call("make", name);
         create(None)?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let driver = created.elapsed();
+    COUNTS.without[kind].add(driver);
+    note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -713,14 +713,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry {
-        dir: PathBuf,
-        pending: Arc<Pending>,
-        disk_index: Arc<DiskIndex>,
-        name: String,
-        blob: Arc<[u8]>,
-        replace: bool,
-    },
+    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -734,7 +727,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
-        disk_index: store.disk_index.clone(),
         name: name.to_owned(),
         blob,
         replace,
@@ -772,14 +764,8 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, disk_index, name, blob, replace } => {
-                        let indexed = !replace && key_of(&name).is_some_and(|key| {
-                            disk_index.lock().unwrap_or_else(|e| e.into_inner())
-                                .as_ref().is_some_and(|keys| keys.contains(&key))
-                        });
-                        if !indexed && write(&dir, &name, &blob, replace) {
-                            update_index(&disk_index, &name, true);
-                        }
+                    Job::Entry { dir, pending, name, blob, replace } => {
+                        write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
@@ -803,13 +789,12 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole. Returns whether a full-length
-/// entry is now on disk.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
+/// name beside it, renamed over it when whole.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    if !replace && let Ok(metadata) = path.metadata() && metadata.is_file() {
-        return metadata.len() > HEADER as u64;
+    if !replace && path.is_file() {
+        return;
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -828,14 +813,12 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
-            !blob.is_empty()
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
-            false
         }
     }
 }

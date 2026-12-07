@@ -1,5 +1,4 @@
-//! The R2 throttle notch in vehicles, ported from the title's PS5 build
-//! (VIctory-xmem `vehicle_notch`, PR #367).
+//! The R2 throttle notch in vehicles, ported from the title's PS5 build.
 //!
 //! Both builds keep a per-frame vehicle trigger producer (Xbox `0x140d1b510`)
 //! that drives the trigger-effect sources by name. On the PS5 (`sub_5B32C20`,
@@ -12,9 +11,7 @@
 //!   leaves it), with the producer's gate (`0x140d1bab0`) and the vehicle's
 //!   component-12 byte +0x14d (a script-set flag; no component counts as set).
 //!   The PS5 also asks a user setting (+0x27c of its settings object), which
-//!   the Xbox build has no counterpart of; a DualSense being the pad slot 0
-//!   is read from ([`sony_pad::live_dualsense`]) stands for it, so other
-//!   pads see the title's own behaviour;
+//!   the Xbox build has no counterpart of; DualSense mode stands for it;
 //! - classes 9 to 11 take the profile as it is;
 //! - otherwise the profile holds while the vehicle's component 17 has both
 //!   words at +0x5d0/+0x5d8 set, recording the throttle each frame; without
@@ -22,25 +19,14 @@
 //!   value, and is dropped (the record reset to -1) once it moves further.
 //!
 //! The PS5 reads the throttle as the control value of the vehicle's
-//! accelerate action; here it is the DualSense's own right trigger as its
-//! last report gave it, the trigger the notch is shown on. (VIctory-xmem
-//! reads the title's pad object for it, at +0x4c; nothing of the title's is
-//! kept here between calls.) While no DualSense is live the block does not
-//! run and the recorded throttle is forgotten, so a pad that comes back
-//! starts as the PS5 does.
+//! accelerate action; here it is the pad's right trigger after its dead zone
+//! (pad +0x4c), the trigger the notch is shown on.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use crate::sony_pad;
-
-/// The producer's call in its caller `0x140d1ab40`, the producer, and the
-/// call's bytes (`E8` and the distance from its end to the producer).
+/// The producer's call in its caller `0x140d1ab40`, and the producer.
 const CALL_SITE: usize = 0xd1_ab6a;
 const PRODUCER: usize = 0xd1_b510;
-const CALL: [u8; 5] = {
-    let rel = ((PRODUCER - (CALL_SITE + 5)) as u32).to_le_bytes();
-    [0xe8, rel[0], rel[1], rel[2], rel[3]]
-};
 /// The title functions the PS5 block calls, as the Xbox build has them.
 const PLAYER_VEHICLE: usize = 0x4dd_7540;
 const CONTROL_MODE: usize = 0x74_f3b0;
@@ -55,8 +41,7 @@ const COMPONENT_17: usize = 0x4e2_4670;
 const NOTCH_SOURCE: u32 = 1_937_662_562;
 const SOURCE_TYPE: u32 = 3_185_043_843;
 
-/// The producer leaves nothing in `rax` that its one caller reads.
-type Producer = extern "system" fn(usize, usize);
+type Producer = extern "system" fn(usize, usize) -> u8;
 type Lookup = extern "system" fn(u32) -> usize;
 type Mode = extern "system" fn(usize) -> u32;
 type Chooser = extern "system" fn(usize, *mut u32, *mut u32, u8) -> u64;
@@ -67,12 +52,27 @@ type IsType = extern "system" fn(usize, u32) -> u8;
 type SetKey = extern "system" fn(usize, u32);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static LOG: AtomicBool = AtomicBool::new(false);
+static LOG: AtomicUsize = AtomicUsize::new(0);
+/// Whether a PlayStation pad is currently active (or forced on). When false,
+/// [`producer`] leaves the Xbox producer's output untouched.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The PS5's recorded throttle (its global 0xA97B390), as f32 bits; -1 at start.
-static RECORDED: AtomicU32 = AtomicU32::new(NO_RECORD);
-const NO_RECORD: u32 = (-1.0f32).to_bits();
+static RECORDED: AtomicU32 = AtomicU32::new(0xbf80_0000);
+/// The pad object (set by the effect hook), for its right trigger.
+static PAD: AtomicUsize = AtomicUsize::new(0);
 /// The last decision logged, to log changes only.
-static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Enables or disables the PS5 R2 notch at runtime (e.g. when a PlayStation
+/// pad connects or disconnects after startup).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// Records the pad object the title hands its effect handler.
+pub fn set_pad(pad: usize) {
+    PAD.store(pad, Ordering::Relaxed);
+}
 
 /// What the PS5 block decides for one frame: whether the notch profile is
 /// applied. `recorded` is its stored throttle.
@@ -95,40 +95,49 @@ fn decide(class: u8, gated: bool, geared: bool, throttle: f32, recorded: &mut f3
     false
 }
 
-/// The title function at `offset`.
-///
-/// # Safety
-/// `T` is the function pointer type of the title function at `offset` (see
-/// the constants above), and [`install`] has stored the image's base.
-unsafe fn at<T: Copy>(offset: usize) -> T {
-    const { assert!(size_of::<T>() == size_of::<usize>()) };
+/// The right trigger, 0..1 after the pad's dead zone, or -1 (the PS5's
+/// value when it cannot read the control) without a pad.
+fn throttle() -> f32 {
+    let pad = PAD.load(Ordering::Relaxed);
+    if pad == 0 {
+        return -1.0;
+    }
+    // SAFETY: the pad object the title passed its handler; it lives as long
+    // as the pad, which outlives play. +0x48/+0x4c hold the triggers.
+    let v = unsafe { *((pad + 0x4c) as *const f32) };
+    if v.is_finite() {
+        v.clamp(-1.0, 1.0)
+    } else {
+        -1.0
+    }
+}
+
+fn at<T>(offset: usize) -> T {
     let addr = BASE.load(Ordering::Relaxed) + offset;
-    // SAFETY: a function pointer of the address's size, by contract.
+    // SAFETY: `T` is a function pointer type matching the title function
+    // at `offset` (see the constants above).
     unsafe { std::mem::transmute_copy(&addr) }
 }
 
-extern "system" fn producer(owner: usize, player: usize) {
-    // SAFETY: the title's producer, called where the title calls it, with
-    // its arguments; the block after it reads what the producer has read.
-    unsafe {
-        at::<Producer>(PRODUCER)(owner, player);
-        match sony_pad::live_dualsense() {
-            Some(pad) => notch(owner, player, pad.right_trigger.clamp(0.0, 1.0)),
-            None => RECORDED.store(NO_RECORD, Ordering::Relaxed),
-        }
+extern "system" fn producer(owner: usize, player: usize) -> u8 {
+    let original: Producer = at(PRODUCER);
+    let result = original(owner, player);
+    if ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: called where the title calls its producer, with its arguments.
+        unsafe { notch(owner, player) };
     }
+    result
 }
 
-/// The PS5 block for source 1937662562, run after the Xbox producer, with
-/// the pad's right trigger (0 to 1) as the `throttle`.
+/// The PS5 block for source 1937662562, run after the Xbox producer.
 ///
 /// # Safety
 /// `owner` and `player` are what the title passes its vehicle producer.
-unsafe fn notch(owner: usize, player: usize, throttle: f32) {
+unsafe fn notch(owner: usize, player: usize) {
     if owner == 0 || player == 0 {
         return;
     }
-    // SAFETY (whole block): the reads follow the producer's own; the calls
+    // SAFETY: (whole block) the reads follow the producer's own; the calls
     // are the title functions it and the PS5 block call, on the title's
     // thread, with the arguments they are given there.
     unsafe {
@@ -159,6 +168,7 @@ unsafe fn notch(owner: usize, player: usize, throttle: f32) {
             0 => false,
             c => *((c + 0x5d0) as *const u16) != 0xffff && *((c + 0x5d8) as *const u16) != 0xffff,
         };
+        let throttle = throttle();
         let mut recorded = f32::from_bits(RECORDED.load(Ordering::Relaxed));
         let apply = decide(class, gate && flagged, geared, throttle, &mut recorded);
         RECORDED.store(recorded.to_bits(), Ordering::Relaxed);
@@ -193,13 +203,13 @@ unsafe fn notch(owner: usize, player: usize, throttle: f32) {
             (*(refs as *const AtomicI32)).fetch_sub(1, Ordering::SeqCst);
         }
 
-        if LOG.load(Ordering::Relaxed) {
-            let state = (class as u64)
-                | (gate as u64) << 8
-                | (flagged as u64) << 9
-                | (geared as u64) << 10
-                | (apply as u64) << 11
-                | (key as u64) << 12;
+        if LOG.load(Ordering::Relaxed) != 0 {
+            let state = (class as u32)
+                | (gate as u32) << 8
+                | (flagged as u32) << 9
+                | (geared as u32) << 10
+                | (apply as u32) << 11
+                | (key & 0xfff) << 12;
             if LAST.swap(state, Ordering::Relaxed) != state {
                 tracing::info!(
                     class,
@@ -221,35 +231,63 @@ unsafe fn notch(owner: usize, player: usize, throttle: f32) {
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
-pub(crate) unsafe fn install(base: usize, size: usize, log: bool) {
+#[cfg(windows)]
+pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+    };
     if CALL_SITE + 5 > size {
         return;
     }
-    BASE.store(base, Ordering::Relaxed);
-    LOG.store(log, Ordering::Relaxed);
-    let hook = producer as extern "system" fn(usize, usize) as usize;
-    // SAFETY: a call inside the mapped image (checked above), compared with
-    // `CALL` before it is written; `producer` has the producer's signature,
-    // and nothing runs yet.
-    match unsafe { crate::detour::call_site(base + CALL_SITE, &CALL, hook) } {
-        Ok(()) => tracing::info!(
-            "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer (DualSense only)"
-        ),
-        Err(crate::detour::DetourError::OtherCode(_)) => {
-            tracing::warn!("R2 notch: not installed, the call is not the expected one (another build?)")
+    let site = (base + CALL_SITE) as *mut u8;
+    // SAFETY: inside the mapped image (checked above); nothing runs yet.
+    unsafe {
+        let rel = std::ptr::read_unaligned(site.add(1) as *const i32);
+        if *site != 0xe8
+            || (base + CALL_SITE + 5).wrapping_add(rel as isize as usize) != base + PRODUCER
+        {
+            tracing::warn!(
+                "R2 notch: not installed, the call is not the expected one (another build?)"
+            );
+            return;
         }
-        Err(e) => tracing::warn!(error = %e, "R2 notch: not installed"),
+        BASE.store(base, Ordering::Relaxed);
+        LOG.store(log as usize, Ordering::Relaxed);
+        ACTIVE.store(active, Ordering::Relaxed);
+        let page = match crate::tls::near(base, size) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "R2 notch: not installed, no page near the image");
+                return;
+            }
+        };
+        // mov rax, imm64; jmp rax
+        let mut code = vec![0x48, 0xb8];
+        code.extend((producer as *const () as usize).to_le_bytes());
+        code.extend([0xff, 0xe0]);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+        let mut old = 0;
+        VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
+        let rel = (page as isize - (base + CALL_SITE + 5) as isize) as i32;
+        if VirtualProtect(site as _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            tracing::warn!("R2 notch: not installed, the call would not become writable");
+            return;
+        }
+        std::ptr::write_unaligned(site.add(1) as *mut i32, rel);
+        VirtualProtect(site as _, 5, old, &mut old);
+    }
+    if active {
+        tracing::info!(
+            "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer"
+        );
+    } else {
+        tracing::debug!("R2 notch: hook placed in standby until a PlayStation pad connects");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn call_bytes() {
-        assert_eq!(CALL, [0xe8, 0xa1, 0x09, 0x00, 0x00]);
-    }
 
     #[test]
     fn decisions() {

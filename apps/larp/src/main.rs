@@ -36,7 +36,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -101,7 +101,7 @@ enum Command {
         list: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<std::num::NonZeroUsize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -123,12 +123,12 @@ enum Command {
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
         /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
@@ -169,6 +169,21 @@ enum Console {
     SeriesS,
 }
 
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!(
+            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
+        ))
+    }
+}
+
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
@@ -205,7 +220,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,
@@ -217,12 +232,17 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // First thing on the execute path, before anything that can load a
+            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
+            // pulls in a `winmm.dll` proxy beside larp.exe as its own
+            // dependency. A proxy or mod reads the process' name once, in its
+            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
+            // be in place by then, or a patch gated on that name stays off.
+            let host = execute.then(host_name::apply);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if execute {
-                // Before anything that can pull a mod in (see `host_name::apply`).
-                let host = host_name::apply();
+            if let Some(host) = host {
                 advisor::check();
                 mods::load_all(host);
             }
@@ -256,6 +276,41 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{parse_budget_mb, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["larp", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "larp",
+            "run",
+            "game.exe",
+            "--stream-budget",
+            "1048576",
+            "--card-budget",
+            "1"
+        ])
+        .is_ok());
+    }
+}
+
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let game = match &cfg.game_dir {
@@ -277,14 +332,38 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn translate_requires_a_positive_worker_count() {
+    let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
+    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+    assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
+    use anyhow::Context;
+
+    let paths = if paths.is_empty() {
+        vec![larp_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
+    } else {
+        paths
+    };
+    for root in &paths {
+        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
     }
-    let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
+    Ok(paths)
+}
+
+#[cfg(test)]
+#[test]
+fn scans_report_a_missing_root_even_when_another_exists() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let missing = file.join("missing");
+    assert!(default_paths(vec![file.clone()]).is_ok());
+    let err = default_paths(vec![file, missing.clone()]).unwrap_err();
+    assert!(err.to_string().contains(&*missing.to_string_lossy()));
 }
 
 /// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.

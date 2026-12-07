@@ -1171,6 +1171,66 @@ mod tests {
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }
+
+    #[test]
+    fn converter_compacts_input_lazily_and_reuses_capacity() {
+        let mut conv = Converter::new(2, 1.0);
+        for f in 0..8 {
+            conv.input.push(f as f32);
+            conv.input.push(-(f as f32));
+        }
+        let cap_before = conv.input.capacity();
+        // Advance halfway: input_head < len / 2 until consumed >= len / 2.
+        let used = conv.run(1.0, 0.0);
+        assert_eq!(used, 7);
+        assert_eq!(conv.input_head, 0, ">= half consumed should trigger compaction");
+        assert_eq!(conv.input_frames(), 1);
+        assert_eq!(&conv.input, &[7.0, -7.0]);
+        assert_eq!(conv.input.capacity(), cap_before);
+
+        // Append lots so remaining keeps input_head < half, then check output consistency.
+        for f in 8..20 {
+            conv.input.push(f as f32);
+            conv.input.push(-(f as f32));
+        }
+        conv.input_head = 0;
+        // Consume only 2 of 13 frames by temporarily checking compact_input threshold directly.
+        conv.input_head = 4; // 4 < 26 / 2
+        conv.compact_input();
+        assert_eq!(conv.input_head, 4, "prefix under half stays unshifted");
+        assert_eq!(conv.input_frames(), 11);
+
+        conv.reset();
+        assert_eq!(conv.input_head, 0);
+        assert_eq!(conv.input_frames(), 0);
+        assert!(conv.output.is_empty());
+    }
+
+    #[test]
+    fn decode_into_scratch_reuses_buffer_without_shrinking() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut scratch = Vec::new();
+        let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
+            .expect("first decode")
+            .len();
+        assert_eq!(first_len, 960);
+        let cap = scratch.capacity();
+        let ptr = scratch.as_ptr();
+        assert!(cap >= MAX_FRAMES);
+
+        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 10, 100)
+            .expect("second decode");
+        assert_eq!(second.len(), 100);
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
 }
 
 /// Sizes and offsets as the console lays them out.

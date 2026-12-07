@@ -60,14 +60,11 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Arc<[u8]>,
+    container: Vec<u8>,
     pub(crate) renodx: Option<crate::renodx::Role>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// Synthetic pixel stage for quad mask variants without a pixel shader
-    /// ([`quad_mask_stage`]).
-    quad_mask: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -113,11 +110,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: Arc::from(bytes),
+                container: bytes.to_vec(),
                 renodx: crate::renodx::role(stage, bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
-                quad_mask: OnceLock::new(),
             })
         })
         .clone()
@@ -362,38 +358,32 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    first
-        .quad_mask
-        .get_or_init(|| {
-            let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
-                Ok(host) => host,
-                Err(e) => {
-                    tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-                    return None;
-                }
-            };
-            let translated = OnceLock::new();
-            let _ = translated.set(Some(Translated {
-                host,
-                used: Vec::new(),
-                stores: false,
-                stores_by_address: false,
-                stores_images: false,
-                threads: None,
-                replaced: false,
-            }));
-            Some(Arc::new(Shader {
-                stage: "pixel",
-                // (not a program's hash: nothing is found by it)
-                hash: format!("{}-quad-mask", first.hash),
-                container: Arc::from([]),
-                renodx: first.renodx,
-                translated,
-                quad: OnceLock::new(),
-                quad_mask: OnceLock::new(),
-            }))
-        })
-        .clone()
+    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(Translated {
+        host,
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+    }));
+    Some(Arc::new(Shader {
+        stage: "pixel",
+        // (not a program's hash: nothing is found by it)
+        hash: format!("{}-quad-mask", first.hash),
+        container: Vec::new(),
+        renodx: first.renodx,
+        translated,
+        quad: OnceLock::new(),
+    }))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -738,7 +728,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -939,7 +929,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -964,17 +954,12 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
-}
-
-/// Tracks consecutive steady-world frames (`>= 500` draws) for P11 async
-/// non-lasting graphics PSO compilation.
-pub(crate) fn note_present(frame_draws: u64) {
-    make::note_present(frame_draws);
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -984,7 +969,7 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
-/// stall observer calls it once a run, at its first report of a stall
+/// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
@@ -1014,6 +999,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

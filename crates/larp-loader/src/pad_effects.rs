@@ -164,8 +164,8 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
     tracing::info!(log, "pad effects: hooked title pad_effects vtable for Sony light bar & triggers");
     // SAFETY: as for this function.
     unsafe {
-        crate::vehicle_notch::install(base, size, log);
-        crate::ps5_rumble::install(base, size);
+        crate::vehicle_notch::install(base, size, log, true);
+        crate::ps5_rumble::install(base, size, true);
     }
 }
 

@@ -25,9 +25,32 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
+}
+
+/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
+fn asked_on(value: &str) -> bool {
+    value.trim() == "1"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_on;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
 }
 
 /// Whether the swap chain is currently presenting HDR (PQ or scRGB).
@@ -77,24 +100,9 @@ impl Encoding {
     }
 }
 
-/// The Xbox HDR compositor can put the SDR UI first and the HDR scene
-/// second. Identify that case by the declared encodings, not plane order.
-pub(crate) fn hdr_scene_is_second(colors: [Option<Encoding>; 2]) -> bool {
-    colors == [Some(Encoding::Sdr), Some(Encoding::Pq)]
-}
-
 #[cfg(test)]
-mod tests {
+mod encoding_tests {
     use super::*;
-
-    #[test]
-    fn recognizes_both_orders_without_reordering_sdr_or_unknown_planes() {
-        use Encoding::{Pq, Sdr};
-        assert!(hdr_scene_is_second([Some(Sdr), Some(Pq)]));
-        assert!(!hdr_scene_is_second([Some(Pq), Some(Sdr)]));
-        assert!(!hdr_scene_is_second([Some(Sdr), Some(Sdr)]));
-        assert!(!hdr_scene_is_second([None, Some(Pq)]));
-    }
 
     #[test]
     fn only_explicit_full_range_pq_in_a_ten_bit_target_is_hdr10() {

@@ -199,9 +199,9 @@ struct Card {
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
-/// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
-/// asked for (bound, or brought up to date) in the card's memory and in
-/// the PC's only.
+/// (they stay in the PC's memory). Then, since the frame-rate line that
+/// last logged them (it takes them): 1/2 copies asked for (bound, or brought
+/// up to date) in the card's memory and in the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
@@ -293,6 +293,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
+        return None;
+    }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
         return None;
     }
     // Only while the card has room by the layer's budget
@@ -735,20 +741,40 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+        return;
+    }
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let mut dropped = if pool.len() > 8 {
+            pool.drain(8..).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            let next = total.saturating_add(pool[i].capacity());
+            if next <= SNAPSHOT_POOL_KEPT {
+                total = next;
+                i += 1;
+            } else {
+                dropped.push(pool.remove(i));
+            }
+        }
+        dropped
+    };
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1739,30 +1765,6 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
-    /// The host GPU virtual address of `self.buffer`'s byte 0, cached at creation.
-    #[inline]
-    pub(crate) fn gpu_base(&self) -> u64 {
-        self.gpu
-    }
-
-    /// Clamps `len` to the bytes remaining in this copy from `address` on.
-    #[inline]
-    pub(crate) fn clamped_len(&self, address: u64, len: u64) -> u64 {
-        len.min(self.start + self.len - address)
-    }
-
-    /// The buffer object behind this copy, if it is an uploaded buffer object.
-    #[inline]
-    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
-        self.uploaded.as_ref()
-    }
-
-    /// Whether this copy is the fed graphics heap.
-    #[inline]
-    pub(crate) fn is_fed(&self) -> bool {
-        self.fed
-    }
-
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -1825,13 +1827,6 @@ impl Shadow {
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len, ask);
-    }
-
-    /// Whether [`Shadow::used_by`] does anything for this copy: a window's
-    /// use is noted, or a buffer object's copy may note a use under an open
-    /// write lock. (False: `used_by` is a no-op, whatever the list.)
-    pub(crate) fn needs_used_by(&self) -> bool {
-        self.window || self.uploaded.is_some()
     }
 
     /// Whether the copy is a window of memory in no known buffer.
@@ -3805,6 +3800,17 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4786,6 +4792,7 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -4798,6 +4805,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
     // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
     if start < NULL_PAGE {
+        drop(map);
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, end - address, std::panic::Location::caller());
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
@@ -4812,85 +4820,87 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    let location = std::panic::Location::caller();
-    let check_window_reach = || {
+    if let Some(shadow) = map.get(&(start, len)) {
+        // Every ask is checked here as when a window is made: a buffer
+        // taken since the window was made may lie in its reach (an ask
+        // without a length reads on to the window's end; a sized ask may
+        // start below the buffer and run into it).
         let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
         if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(address as usize, bytes as usize, start as usize, len as usize, location);
-        }
-    };
-    {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&(start, len)) {
-            check_window_reach();
-            note(shadow);
-            return Some(shadow.clone());
-        }
-    }
-    // Allocate the D3D12 resource with `LOOSE` unlocked so `CreateCommittedResource`
-    // does not serialize other recording threads on the `LOOSE` mutex (matches `lookup`).
-    let shadow = if crate::regions::owned(start as usize, len as usize) {
-        // Memory the GPU owns: a window of its own in the card's memory, kept
-        // for the run. Outside buffers there it shows bytes no buffer's copy
-        // shares (said once: no such ask is expected, the title's pool holds
-        // buffer and texture objects only).
-        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        Arc::new(Shadow::owned_copy(start, len, true)?)
-    } else {
-        // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-        // its bytes there title memory's (counted, and said).
-        if crate::regions::touches_taken(start as usize, len as usize) {
-            crate::regions::window_over_taken(
+            crate::regions::ask_reaches_taken(
                 address as usize,
-                (end - address) as usize,
+                bytes as usize,
                 start as usize,
                 len as usize,
                 std::panic::Location::caller(),
             );
-            check_window_reach();
         }
-        // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-        let mapped = window_mapped_for(len);
-        let is_mapped = mapped.is_some();
-        let (buffer, data) = match mapped {
-            Some(made) => made,
-            None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
-        };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        tracing::trace!(
-            start = format_args!("{start:#x}"),
-            len,
-            "host copy: of loose memory, made"
-        );
-        #[cfg(feature = "diagnostics")]
-        if crate::bufobj::counts_miss(address as usize) {
-            padded::window_made();
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = is_mapped;
-        Arc::new(shadow)
-    };
-    let (result, duplicate) = {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&(start, len)) {
-            note(existing);
-            (existing.clone(), Some(shadow))
-        } else {
-            note(&shadow);
-            map.insert((start, len), shadow.clone());
-            // Publish invalidation before releasing `LOOSE` so no concurrent
-            // reader can see the new shadow under an older `stage::seq()`.
-            crate::descriptor::stage::changed(start, start + len);
-            (shadow, None)
-        }
-    };
-    if let Some(dup) = duplicate {
-        lost(dup);
+        note(shadow);
+        return Some(shadow.clone());
     }
-    Some(result)
+    // Memory the GPU owns: a window of its own in the card's memory, kept
+    // for the run. Outside buffers there it shows bytes no buffer's copy
+    // shares (said once: no such ask is expected, the title's pool holds
+    // buffer and texture objects only).
+    if crate::regions::owned(start as usize, len as usize) {
+        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
+        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        crate::descriptor::stage::changed(start, start + len);
+        return Some(shadow);
+    }
+    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
+    // its bytes there title memory's (counted). That is wrong only for an
+    // ask that reads them: an ask inside a buffer gets the buffer's copy
+    // (`lookup`), and a view through the window reads its own range alone,
+    // so only an ask whose reach meets the taken buffer is said as an error.
+    if crate::regions::touches_taken(start as usize, len as usize) {
+        crate::regions::window_over_taken(
+            address as usize,
+            (end - address) as usize,
+            start as usize,
+            len as usize,
+            std::panic::Location::caller(),
+        );
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
+    }
+    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    let mapped = window_mapped_for(len);
+    let is_mapped = mapped.is_some();
+    let (buffer, data) = match mapped {
+        Some(made) => made,
+        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+    };
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    tracing::trace!(
+        start = format_args!("{start:#x}"),
+        len,
+        "host copy: of loose memory, made"
+    );
+    #[cfg(feature = "diagnostics")]
+    if crate::bufobj::counts_miss(address as usize) {
+        padded::window_made();
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.mapped = is_mapped;
+    let shadow = Arc::new(shadow);
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    crate::descriptor::stage::changed(start, start + len);
+    Some(shadow)
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -4928,6 +4938,32 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Single buffer > 64 MiB must be refused, not kept.
+        give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        for _ in 0..3 {
+            give_back(Vec::with_capacity(30 << 20));
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Reuse pops a matching buffer.
+        let reused = pooled(20 << 20);
+        assert!(reused.capacity() >= (20 << 20));
+        assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        drop(reused);
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

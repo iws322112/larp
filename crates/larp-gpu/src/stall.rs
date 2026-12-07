@@ -109,11 +109,9 @@ static SLOT: [Slot; SLOTS] = [const {
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
-/// thread not started), returning `0` when `LARP_STALL_S=0` so disabled
-/// stall watching never reads `Instant::now()` on every lock.
+/// thread not started, or `LARP_STALL_S=0`).
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
-        0 if after_s() == 0 => 0,
         0 => now_ms(),
         at => at,
     }
@@ -243,7 +241,29 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
+    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
+}
+
+/// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
+/// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
+/// cmd keeps the space, and a padded `0` must still turn the watcher off.
+fn parse_stall_s(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stall_s;
+
+    #[test]
+    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
+        assert_eq!(parse_stall_s(None), 20);
+        assert_eq!(parse_stall_s(Some("30")), 30);
+        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
+        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
+        assert_eq!(parse_stall_s(Some("soon")), 20);
+        assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -273,18 +293,9 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    // Dump every thread's stack at the *first* report, not
-                    // just the second: the title's own watchdog can end the
-                    // process once its heartbeat has not moved for about
-                    // 30 s (`larp_loader::hooks::HEARTBEAT`), which is
-                    // sooner than a second report at `3 * LARP_STALL_S`
-                    // (60 s by default) ever fires. A run on 2026-12-05
-                    // stalled at frame 23380 and was killed by the
-                    // watchdog ~11 s after this first report, before any
-                    // stack was ever dumped. `stacks` only dumps once
-                    // (`DONE`), so this costs nothing extra on a stall
-                    // that later resolves on its own.
-                    stacks(&format!("no frame begun for {s} s (report {said})"));
+                    if said == 2 {
+                        stacks("still no frame");
+                    }
                 }
             }
         });
@@ -301,13 +312,10 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). Dumped at the
-/// *first* report of a stall (`LARP_STALL_S`, 20 s by default), because a
-/// title stopped for good says nothing else and no debugger attaches from
-/// outside under Proton, *and* because the title's own watchdog can end
-/// the process itself about 30 s after it stops advancing
-/// (`larp_loader::hooks::HEARTBEAT`) - sooner than a would-be second report
-/// at `3 * LARP_STALL_S` (60 s) ever fires. `LARP_STACKS` (diagnostics
+/// stall (at a lock of ours, the title's, or in the system). At the second
+/// report of a stall, three times `LARP_STALL_S` without a frame: a
+/// title that has stopped for good says nothing else, and no debugger
+/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

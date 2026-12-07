@@ -660,6 +660,10 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     let cap = total.min(CHUNK);
     let read_into = |beside: &mut Vec<u8>| {
         if beside.len() < cap {
+            if beside.capacity() < cap {
+                let extra = cap - beside.len();
+                beside.reserve_exact(extra);
+            }
             beside.resize(cap, 0);
         }
         let mut done = 0;
@@ -679,6 +683,10 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             if n < want {
                 break;
             }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
         }
         done / size
     };
