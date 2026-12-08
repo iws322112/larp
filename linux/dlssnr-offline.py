@@ -24,22 +24,6 @@ DIRS = {
 }
 
 
-def enabled(path):
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return False
-    encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-    on = False
-    for line in raw.decode(encoding, errors="replace").splitlines():
-        key, sep, value = line.split("#", 1)[0].split(";", 1)[0].partition("=")
-        if sep and key.strip() == "dlssnr":
-            value = value.strip().casefold()
-            if value in ("on", "1", "off", "0", "default"):
-                on = value in ("on", "1")
-    return on
-
-
 def available(package):
     return (
         (package / ".ferestre-sha256").is_file()
@@ -65,8 +49,6 @@ def stage(package, dest):
 
 if __name__ == "__main__":
     command, path, *args = sys.argv[1:]
-    if command == "enabled":
-        sys.exit(0 if enabled(Path(path)) else 1)
     if command == "available":
         sys.exit(0 if available(Path(path)) else 1)
     if command == "stage":

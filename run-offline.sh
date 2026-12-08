@@ -92,12 +92,22 @@ if [[ "$mode" == --play ]]; then
                --setenv LARP_OPT_LIST_REUSE 0
                --setenv LARP_OPT_RELEASE_HELD 0)
     fi
-    if (( fsr )); then
-        [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
-           -f "$base/fsr4/amdxc64.dll" && -f "$base/fsr4/amdxcffx64.dll" ]] ||
+    script_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+    options=$(/usr/bin/python3 -IS "$script_dir/linux/offline-settings.py" "$base/state/data/7952987A/settings.ini")
+    read -r fsr_selected nr_selected <<< "$options"
+    # F10 chooses the algorithm and scale. Mount the cached runtime when FSR
+    # was selected, without setting either option in the Wine environment.
+    if (( fsr || fsr_selected )); then
+        if [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
+              -f "$base/fsr4/amdxc64.dll" &&
+              -f "$base/fsr4/amdxcffx64.dll" ]]; then
+            args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
+                   --setenv FSR4_UPGRADE 1)
+        elif (( fsr )); then
             die 'the local FidelityFX runtime is missing'
-        args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
-               --setenv FSR4_UPGRADE 1)
+        else
+            printf '%s\n' 'cnf-offline: FSR was selected but the FidelityFX runtime is missing' >&2
+        fi
     fi
     local_pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || local_pad=
     pads=()
@@ -134,10 +144,10 @@ if [[ "$mode" == --play ]]; then
     number=$(cat "/sys/class/drm/${render##*/}/dev")
     char_dir=$(realpath -e "/sys/dev/char/$number")
     pci_dir=$(realpath -e "$char_dir/device")
-    nr_helper=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/linux/dlssnr-offline.py
+    nr_helper="$script_dir/linux/dlssnr-offline.py"
     nr_package=${XDG_STATE_HOME:-"$HOME/.local/state"}/ferestre/dlssnr/packages/0.0.9-x86_64
     nr_status=off
-    if /usr/bin/python3 -IS "$nr_helper" enabled "$base/state/data/7952987A/settings.ini"; then
+    if (( nr_selected )); then
         device=$(<"$pci_dir/device")
         gfx_major=$(cat "$pci_dir/ip_discovery/die/0/GC/0/major" 2>/dev/null) || gfx_major=
         if [[ "$gfx_major" != 12 && ! "$device" =~ ^0x(7550|7551|7590)$ ]]; then
