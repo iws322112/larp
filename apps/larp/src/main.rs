@@ -23,6 +23,8 @@ mod stamp;
 mod subrender;
 mod translate;
 mod weather;
+#[cfg(all(feature = "private-wardrobe", target_env = "msvc"))]
+mod lucia_wardrobe;
 mod ziplogs;
 
 use std::path::PathBuf;

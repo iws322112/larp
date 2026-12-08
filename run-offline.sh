@@ -60,6 +60,7 @@ args=(--unshare-user --disable-userns --unshare-all --cap-drop ALL
       --setenv LARP_DATA_DIR 'Z:\state\data'
       --setenv LARP_SHADER_REPLACE 'Z:\app\shader-replace'
       --setenv LARP_NO_MODS 1
+      --setenv CNF_LUCIA_WARDROBE 1
       --setenv LARP_NATIVE_SHADERS '0873f80dd84a3c5c 32ed072b9f845048 3592426e3e9142d8 36f04a4ed0ad1d9b b58eb3ca6ee46427 f22a76fcb967ee59 f607780aa8e502d0'
       --setenv MESA_SHADER_CACHE_DIR /state/mesa-cache
       --setenv VKD3D_SHADER_CACHE_PATH /state/vkd3d-cache

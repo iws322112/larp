@@ -38,6 +38,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod lucia_wardrobe;
 pub mod spatial_fallback;
 pub mod vehicle;
 

@@ -1267,6 +1267,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(all(feature = "private-wardrobe", target_env = "msvc"))]
+pub(crate) fn ingame_tick_hooked() -> bool {
+    INGAME_TICK.load(Ordering::Acquire) != 0
+}
+
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`larp_gpu::reflex`).
@@ -1275,6 +1280,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
     let result = original(state);
+    #[cfg(all(feature = "private-wardrobe", target_env = "msvc"))]
+    crate::lucia_wardrobe::tick();
     larp_hle::reflex::tick_end();
     result
 }

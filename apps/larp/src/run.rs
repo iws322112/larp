@@ -138,6 +138,11 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if !execute {
+        #[cfg(all(feature = "private-wardrobe", target_env = "msvc"))]
+        if std::env::var("CNF_LUCIA_WARDROBE").as_deref() == Ok("1") {
+            anyhow::ensure!(crate::lucia_wardrobe::verified(&hash, image.base()), "wardrobe signatures did not match");
+            println!("wardrobe       native signatures verified (no title routines called)");
+        }
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
@@ -270,6 +275,8 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    #[cfg(all(feature = "private-wardrobe", target_env = "msvc"))]
+    crate::lucia_wardrobe::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

@@ -59,6 +59,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Session-only wardrobe control on the private build.
+    LuciaWardrobe,
 }
 
 struct Section {
@@ -203,9 +205,12 @@ fn tabs(s: &State) -> Vec<Tab> {
         })
         .collect();
     // Tested options this layout does not name: under "Other" in the first tab.
-    let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
-        .map(Item::Opt)
+    let other: Vec<Item> = crate::lucia_wardrobe::available()
+        .then_some(Item::LuciaWardrobe)
+        .into_iter()
+        .chain((0..s.opts.len())
+            .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
+            .map(Item::Opt))
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
@@ -248,6 +253,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::LuciaWardrobe => Some((2, usize::from(crate::lucia_wardrobe::wanted()))),
         _ => None,
     }
 }
@@ -285,6 +291,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::LuciaWardrobe => crate::lucia_wardrobe::ask(to != 0),
         Item::Restart | Item::Export | Item::Import => {}
     }
 }
@@ -438,6 +445,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
                 }
+            }
+            Some(Item::LuciaWardrobe) => {
+                crate::lucia_wardrobe::ask(act & RESET == 0 && !crate::lucia_wardrobe::wanted());
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
@@ -607,6 +617,17 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::LuciaWardrobe => {
+                    let on = crate::lucia_wardrobe::wanted();
+                    Line::Row {
+                        label: t("look.lucia_wardrobe.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -731,6 +752,15 @@ fn view(s: &State) -> View {
                 (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
             ],
             Vec::new(),
+        ),
+        Some(Item::LuciaWardrobe) => (
+            t("look.lucia_wardrobe.label").to_owned(),
+            t("look.lucia_wardrobe.about").to_owned(),
+            vec![
+                (t("menu.choice.off").to_owned(), !crate::lucia_wardrobe::wanted()),
+                (t("menu.choice.on").to_owned(), crate::lucia_wardrobe::wanted()),
+            ],
+            vec![format!("\t{}", crate::lucia_wardrobe::status_text())],
         ),
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
