@@ -95,19 +95,20 @@ if [[ "$mode" == --play ]]; then
     script_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
     options=$(/usr/bin/python3 -IS "$script_dir/linux/offline-settings.py" "$base/state/data/7952987A/settings.ini")
     read -r fsr_selected nr_selected <<< "$options"
-    # F10 chooses the algorithm and scale. Mount the cached runtime when FSR
-    # was selected, without setting either option in the Wine environment.
-    if (( fsr || fsr_selected )); then
-        if [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
-              -f "$base/fsr4/amdxc64.dll" &&
-              -f "$base/fsr4/amdxcffx64.dll" ]]; then
-            args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
-                   --setenv FSR4_UPGRADE 1)
-        elif (( fsr )); then
-            die 'the local FidelityFX runtime is missing'
-        else
-            printf '%s\n' 'cnf-offline: FSR was selected but the FidelityFX runtime is missing' >&2
+    # Have FSR ready so the F10 menu can select it on a renderer reset.
+    # The normal shortcut only uses it when the player chooses it.
+    if [[ -f "$base/fsr4/amd_fidelityfx_loader_dx12.dll" &&
+          -f "$base/fsr4/amdxc64.dll" &&
+          -f "$base/fsr4/amdxcffx64.dll" ]]; then
+        args+=(--ro-bind "$base/fsr4" /fsr4 --setenv LARP_FSR_PATH 'Z:\fsr4'
+               --setenv FSR4_UPGRADE 1)
+        if (( ! fsr )); then
+            args+=(--setenv LARP_FSR_EXPLICIT 1)
         fi
+    elif (( fsr )); then
+        die 'the local FidelityFX runtime is missing'
+    elif (( fsr_selected )); then
+        printf '%s\n' 'cnf-offline: FSR was selected but the FidelityFX runtime is missing' >&2
     fi
     local_pad=$(realpath -e /dev/input/by-id/usb-Flydigi_Flydigi_VADER4_Flydigi_VADER4-event-joystick 2>/dev/null) || local_pad=
     pads=()

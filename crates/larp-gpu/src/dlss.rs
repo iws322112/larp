@@ -73,7 +73,17 @@ fn wanted_for(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod wanted_tests {
-    use super::wanted_for;
+    use super::{DEFAULT, DLSS, FSR, OWN, select_upscaler, wanted_for};
+
+    #[test]
+    fn preloaded_fsr_can_be_selected_live_without_becoming_the_default() {
+        let amd = |upscaler| upscaler == FSR;
+        assert_eq!(select_upscaler(DEFAULT, true, amd), OWN);
+        assert_eq!(select_upscaler(FSR, true, amd), FSR);
+        assert_eq!(select_upscaler(DEFAULT, false, amd), FSR);
+        assert_eq!(select_upscaler(DEFAULT, true, |upscaler| upscaler == DLSS), DLSS);
+        assert_eq!(select_upscaler(FSR, true, |_| false), OWN);
+    }
 
     #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {
@@ -154,9 +164,16 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
+    static FSR_EXPLICIT: OnceLock<bool> = OnceLock::new();
+    let fsr_explicit = *FSR_EXPLICIT.get_or_init(|| larp_core::switch::on("LARP_FSR_EXPLICIT"));
+    select_upscaler(ASKED_UPSCALER.load(Relaxed), fsr_explicit, ready)
+}
+
+fn select_upscaler(asked: u32, fsr_explicit: bool, is_ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        DEFAULT if is_ready(DLSS) => DLSS,
+        DEFAULT if !fsr_explicit && is_ready(FSR) => FSR,
+        u if is_ready(u) => u,
         _ => OWN,
     }
 }
