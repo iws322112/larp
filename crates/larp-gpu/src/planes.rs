@@ -366,7 +366,7 @@ pub(crate) fn set_hdr(on: bool) {
         let l = hdr_look();
         tracing::info!(game = l.paper, ui = l.ui, peak = l.peak, gamma = l.gamma, "HDR: on, HDR10 output from the SDR picture and the scene's gain");
         if !held {
-            tracing::warn!("HDR: no view heap holds the layer's word (its slots reach it), so the final picture pass writes no gain; HDR10 output without the highlight lift");
+            tracing::warn!("HDR: no view heap yet; the gain word will be set when a shift table is made");
         }
     }
     HDR.store(on, Ordering::Release);

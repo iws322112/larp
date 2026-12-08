@@ -486,10 +486,10 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let table = |what: &'static str| {
+        let table = |what: &'static str, words: u32| {
             (!sampler)
                 .then(|| {
-                    let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                    let bytes = u64::from(words) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
                     let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
@@ -507,8 +507,8 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
+        let strides = table("element strides by view heap slot", larp_shader::emit::SLOT_STRIDES_COUNT);
+        let shifts = table("raw view shifts by view heap slot", LAYER_WORD + 1)
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
@@ -519,11 +519,9 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // The layer's word for replacement shaders, past every slot: only a
-        // table no slot reaches holds it.
-        if let Some((_, _, table)) = &shifts
-            && slots_end <= LAYER_WORD
-        {
+        // The extra dword follows the entire shift table, including the
+        // final descriptor on a full-size AMD/Wine heap.
+        if let Some((_, _, table)) = &shifts {
             layer_word_table(table);
         }
         // The dynamic slots that are never handed out.
@@ -2417,13 +2415,10 @@ impl Shifts {
     }
 }
 
-/// The last dword of every view heap's table of shifts (`t253`), which no
-/// slot reaches (a heap of up to `SLOT_STRIDES_COUNT - 1` slots), holds a word
-/// the layer sets for replacement shaders that read that table: 0 (a new
-/// table's) unless [`set_layer_word`] set another. A heap whose slots reach it
-/// does not hold it, and a shader reads that slot's shift there (0 to 15), so
-/// a value it acts on must be none of those: [`LAYER_WORD_HDR_GAIN`].
-pub(crate) const LAYER_WORD: u32 = larp_shader::emit::SLOT_STRIDES_COUNT - 1;
+/// Extra dword after the per-slot shifts in t253, inaccessible to slot
+/// writers even in a 2,097,152-entry heap. Must match HDR_LAYER_WORD in
+/// the SDR final-pass replacement.
+pub(crate) const LAYER_WORD: u32 = larp_shader::emit::SLOT_STRIDES_COUNT;
 /// [`LAYER_WORD`]'s value under `LARP_HDR=sdr` with an HDR10 window
 /// (`crate::planes::set_hdr`): the title's final picture pass encodes the HDR
 /// gain in its target's low bits (shaders/replace/7c649c422f6208e4.pixel.hlsl);
@@ -2436,14 +2431,18 @@ static LAYER_WORD_TABLES: Mutex<Vec<std::sync::Weak<Shifts>>> = Mutex::new(Vec::
 fn layer_word_table(table: &std::sync::Arc<Shifts>) {
     let mut tables = LAYER_WORD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
     tables.retain(|t| t.strong_count() > 0);
-    // SAFETY: inside the mapping (`SLOT_STRIDES_COUNT` dwords); no slot's
-    // writer touches it (the heap's slots end before it).
-    unsafe { table.card.add(LAYER_WORD as usize).write_volatile(LAYER_WORD_VALUE.load(std::sync::atomic::Ordering::Relaxed)) };
+    let value = LAYER_WORD_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: inside the mapping (LAYER_WORD + 1 dwords); no slot writer reaches it.
+    unsafe { table.card.add(LAYER_WORD as usize).write_volatile(value) };
+    if value == LAYER_WORD_HDR_GAIN {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("HDR: gain word initialized in a live shift table"));
+    }
     tables.push(std::sync::Arc::downgrade(table));
 }
 
 /// Sets [`LAYER_WORD`] in every view heap's table of shifts, now and in those
-/// made later. Whether any table holds it (none: every heap's slots reach it).
+/// made later. Returns whether a shift table was already available.
 pub(crate) fn set_layer_word(value: u32) -> bool {
     let tables = LAYER_WORD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
     LAYER_WORD_VALUE.store(value, std::sync::atomic::Ordering::Relaxed);

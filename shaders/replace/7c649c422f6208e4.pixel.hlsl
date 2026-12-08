@@ -171,7 +171,7 @@ struct SPIRV_Cross_Output
 // Only under LARP_HDR=sdr with an HDR10 window: the layer then sets the last dword of t253 (larp-gpu
 // descriptor/host.rs LAYER_WORD, past every slot's shift) to LAYER_WORD_HDR_GAIN. Otherwise none of the
 // above runs and the pass writes exactly what the translation writes.
-static const uint HDR_LAYER_WORD = 2097151u;        // larp_shader::emit::SLOT_STRIDES_COUNT - 1
+static const uint HDR_LAYER_WORD = 2097152u;        // extra word after SLOT_STRIDES_COUNT entries
 static const uint HDR_GAIN_ON = 0x48445231u;        // LAYER_WORD_HDR_GAIN; never a shift (0 to 15)
 static const float3 HDR_LUM = float3(0.2126f, 0.7152f, 0.0722f);
 float hdr_gain_of(float y_sdr, float y_scene)
