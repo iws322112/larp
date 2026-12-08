@@ -14414,12 +14414,9 @@ fn buffers() -> u32 {
     if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
 }
 
-/// Whether the swap chain was made to present without waiting for the
-/// screen's refresh and with tearing allowed (the system says it can:
-/// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
-/// screen when it is made, which a screen of variable refresh follows
-/// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
+/// Whether the swap chain supports the DXGI tearing flag used to request VRR
+/// (FreeSync, G-SYNC). Preserve this creation flag on resize regardless of the
+/// F10 choice. DXGI capability does not mean VRR is active on the display.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -14529,9 +14526,22 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+/// Arguments shared by ordinary presentation and the frame generation worker.
+pub(crate) fn present_args() -> (u32, DXGI_PRESENT) {
+    let (interval, allow_tearing) = crate::present_sync::CONTROL.parameters(TEARING.load(Ordering::Relaxed));
+    (interval, if allow_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+}
+
+/// What the layer requests, not a measurement of the actual display refresh.
+pub fn present_sync_status() -> &'static str {
+    use crate::present_sync::Mode;
+    match crate::present_sync::CONTROL.get() {
+        Mode::Vsync => "VSync: synchronized to display refresh",
+        Mode::Vrr if PRESENT_WINDOW.load(Ordering::Relaxed) == 0 => "FreeSync / VRR: waiting for the swap chain",
+        Mode::Vrr if TEARING.load(Ordering::Relaxed) => "VRR requested. Enable Adaptive Sync in the OS and on the monitor.",
+        Mode::Vrr => "VSync fallback: this swap chain does not support a VRR request",
+        Mode::Off => "No VSync or VRR requested by the game. The compositor may still synchronize.",
+    }
 }
 
 struct Presenter {
@@ -17250,7 +17260,8 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = present_args();
+                presented(p.swap_chain.Present(interval, flags));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17421,11 +17432,14 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
+            let (sync_interval, present_flags) = present_args();
             tracing::info!(
                 width,
                 height,
                 format = format.0,
-                tearing = TEARING.load(Ordering::Relaxed),
+                tearing_supported = TEARING.load(Ordering::Relaxed),
+                sync_interval,
+                present_flags = present_flags.0,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");

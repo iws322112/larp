@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Host swap-chain synchronization (0 off, 1 VSync, 2 VRR).
+    PresentSync,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -108,6 +110,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::PresentSync => Some("VSync"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -125,6 +128,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::PresentSync
             | Target::Upscaler
             | Target::Dlssnr
             | Target::Sharpening
@@ -780,10 +784,20 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "present_sync",
+        page: Page::Picture,
+        label: "Presentation sync",
+        about: "VSync prevents tearing. FreeSync / VRR requests variable refresh from a compatible display and compositor. Off leaves synchronization to the host.",
+        target: Target::PresentSync,
+        choices: &[c("VSync", 1.0), c("FreeSync / VRR", 2.0), c("off", 0.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "sync_interval",
         page: Page::Picture,
-        label: "Sync interval",
-        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
+        label: "Title sync interval (FPS)",
+        about: "The title's display refreshes per frame when its FPS cap is 0. Use Presentation sync to control tearing.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],

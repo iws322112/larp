@@ -87,6 +87,8 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+pub mod present_sync;
+pub use host::present_sync_status;
 pub mod nvapi;
 mod indirect;
 pub mod list;
