@@ -134,6 +134,22 @@ if [[ "$mode" == --play ]]; then
     number=$(cat "/sys/class/drm/${render##*/}/dev")
     char_dir=$(realpath -e "/sys/dev/char/$number")
     pci_dir=$(realpath -e "$char_dir/device")
+    nr_helper=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/linux/dlssnr-offline.py
+    nr_package=${XDG_STATE_HOME:-"$HOME/.local/state"}/ferestre/dlssnr/packages/0.0.9-x86_64
+    nr_status=off
+    if /usr/bin/python3 -IS "$nr_helper" enabled "$base/state/data/7952987A/settings.ini"; then
+        device=$(<"$pci_dir/device")
+        gfx_major=$(cat "$pci_dir/ip_discovery/die/0/GC/0/major" 2>/dev/null) || gfx_major=
+        if [[ "$gfx_major" != 12 && ! "$device" =~ ^0x(7550|7551|7590)$ ]]; then
+            nr_status=unsupported
+        elif ! /usr/bin/python3 -IS "$nr_helper" available "$nr_package"; then
+            nr_status=missing
+        else
+            nr_status=enabled
+            args+=(--ro-bind "$nr_helper" /nr-setup.py --ro-bind "$nr_package" /nr-package)
+        fi
+    fi
+    args+=(--setenv LARP_DLSSNR_STATUS "$nr_status")
     args+=(--ro-bind "$XDG_RUNTIME_DIR/$display" /session/wayland
            --setenv WAYLAND_DISPLAY wayland --dev-bind "$render" "$render"
            --ro-bind "$pci_dir" "$pci_dir" --dir /sys/dev/char
@@ -181,6 +197,28 @@ print(\"Offline namespace and mount checks passed\")
             exec wine /app/larp.exe config
             ;;
         --probe) exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" ;;
-        --play) exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" --execute ;;
+        --play)
+            if [[ "$LARP_DLSSNR_STATUS" = enabled ]]; then
+                nr_app=$(mktemp -d /tmp/dlssnr.XXXXXXXX)
+                if python3 -IS /nr-setup.py stage /nr-package "$nr_app"; then
+                    cp -- /app/larp.exe /app/*.dll "$nr_app/"
+                    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;winevulkan,vulkan-1=n,b"
+                    cd "$nr_app"
+                    echo "DLSSNR-AMD: Ferestre Vulkan feeder (CC_SMALL_FP8)"
+                    result=0
+                    wine ./larp.exe run "Z:\game\game_scarlett_master.exe" --execute || result=$?
+                    mkdir -p /state/dlssnr-logs
+                    for log in ReShade.log dlssnr-amd.log; do
+                        if [[ -f "$log" ]]; then install -m 600 -- "$log" "/state/dlssnr-logs/$log"; fi
+                    done
+                    exit "$result"
+                fi
+                export LARP_DLSSNR_STATUS=missing
+            fi
+            if [[ "$LARP_DLSSNR_STATUS" != off ]]; then
+                printf "DLSSNR-AMD unavailable (%s); starting normally\n" "$LARP_DLSSNR_STATUS" >&2
+            fi
+            exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" --execute
+            ;;
     esac
 ' cnf-offline "$mode" "$HOME" </dev/null

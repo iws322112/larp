@@ -36,6 +36,8 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// Offline Vulkan neural rendering, selected when Ferestre starts the process.
+    Dlssnr,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -89,6 +91,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::Dlssnr => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -123,6 +126,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::Dlssnr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -370,6 +374,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlssnr",
+        page: Page::Picture,
+        label: "DLSSNR-AMD (experimental)",
+        about: "Neural rendering using Ferestre's cached model on RDNA4. Uses Vulkan post-processing with the selected upscaler and frame generation settings. Quit and launch again from Ferestre to apply.",
+        target: Target::Dlssnr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("DLSSNR-AMD is loaded by the Ferestre shortcut when it starts Wine"),
+        env: None,
     },
     Setting {
         key: "upscaler_sharpening",

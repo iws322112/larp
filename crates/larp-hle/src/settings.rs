@@ -246,6 +246,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
+        Target::Dlssnr => None,
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
         Target::UpscalerScale => {
@@ -392,7 +393,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Dlssnr | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 
@@ -430,6 +431,13 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Dlssnr => larp_core::i18n::text(match std::env::var("LARP_DLSSNR_STATUS").as_deref() {
+            Ok("enabled") => "status.dlssnr_enabled",
+            Ok("missing") => "status.dlssnr_missing",
+            Ok("unsupported") => "status.dlssnr_unsupported",
+            _ => "status.dlssnr_off",
+        })
+        .to_owned(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::RenoDx => larp_gpu::renodx::status(),
@@ -1018,6 +1026,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::Dlssnr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1075,6 +1084,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::Dlssnr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
