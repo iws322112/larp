@@ -5,7 +5,7 @@ umask 077
 
 die() { printf 'cnf-offline: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' "Usage: $0 [--sdr] [--fsr4] [--no-pr185] [GAME_DIR]" "       $0 [--play | --probe] [GAME_DIR]" "       $0 --check"
+    printf '%s\n' "Usage: $0 [--sdr | --hdr-from-sdr] [--fsr4] [--no-pr185] [GAME_DIR]" "       $0 [--play | --probe] [GAME_DIR]" "       $0 --check"
 }
 default_game="$HOME/Games/GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 hdr=1
@@ -14,13 +14,14 @@ pr185=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sdr) hdr=0 ;;
+        --hdr-from-sdr) hdr=sdr ;;
         --fsr4) fsr=1 ;;
         --no-pr185) pr185=0 ;;
         *) break ;;
     esac
     shift
 done
-if (( ! hdr || fsr || ! pr185 )) && [[ ${1:-} != --play ]]; then
+if [[ "${1:-}" != --play ]] && { [[ "$hdr" != 1 ]] || (( fsr || ! pr185 )); }; then
     set -- --play "$@"
 fi
 mode=${1:---play}
@@ -80,9 +81,11 @@ if [[ "$mode" == --play ]]; then
     audio_socket="$XDG_RUNTIME_DIR/pulse/native"
     [[ -S "$audio_socket" ]] || die 'play requires a local PipeWire-Pulse or PulseAudio socket'
     # The title requires a Wine playback device when it enters its first menu.
+    dxvk_hdr=1
+    [[ "$hdr" != 0 ]] || dxvk_hdr=0
     args+=(--ro-bind "$audio_socket" /session/pulse/native
            --setenv PULSE_SERVER unix:/session/pulse/native
-           --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$hdr"
+           --setenv LARP_HDR "$hdr" --setenv DXVK_HDR "$dxvk_hdr"
            --setenv LARP_DISPLAY_MODE borderless --setenv LARP_BORDERLESS_EXACT 1
            --setenv LARP_DEFER_CACHED_COMPUTE 1 --setenv LARP_ALIAS_SHARE 0
            --setenv LARP_WINE_NO_SPARSE 0)
