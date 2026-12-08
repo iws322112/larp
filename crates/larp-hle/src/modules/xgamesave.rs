@@ -355,6 +355,11 @@ fn migrate_root(root: &Path) {
         return;
     }
     let _saves = saves_write();
+    migrate_root_locked(root);
+}
+
+/// Cleans old entries while the caller holds the save write lock.
+fn migrate_root_locked(root: &Path) {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -445,6 +450,11 @@ fn used_bytes_except(
     skip_dir_name: Option<&std::ffi::OsStr>,
     prune: bool,
 ) -> u64 {
+    // Migrate before enumerating, so the old entry and its canonical directory
+    // cannot both count toward the quota after a crash between commit and cleanup.
+    if prune {
+        migrate_root_locked(root);
+    }
     let mut total = 0u64;
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -456,18 +466,8 @@ fn used_bytes_except(
         }
         let path = entry.path();
         let file = name.to_string_lossy();
-        if file.ends_with(".gone") {
-            if prune {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-        } else if file.contains('~') {
-            if let Ok(Some(v)) = current_in(&path, prune) {
-                total += v.total_size();
-            }
-        } else if prune
-            && let Some(decoded) = decode(&file)
-            && let Some(dir) = migrate(root, &decoded, &path)
-            && let Ok(Some(v)) = current_named_in(&dir, &decoded, true)
+        if !file.ends_with(".gone") && file.contains('~')
+            && let Ok(Some(v)) = current_in(&path, prune)
         {
             total += v.total_size();
         }
@@ -698,7 +698,8 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
         let _held = held.unwrap();
         let _ = migrate(&root, "slot", &old);
     }
-    let found = containers(&root);
+    migrate_root(&root);
+    let found = container_versions(&root);
     let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
     let blobs = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
@@ -706,7 +707,39 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
     assert_eq!(blobs[1].1, b"second");
-    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found.len(), 1);
+}
+
+/// If a crash happens after `migrate` commits `v1` to the new folder and before
+/// it removes the old one, the next scan counts the active container once
+/// during enumeration and quota checks.
+#[cfg(test)]
+#[test]
+fn crash_after_migration_commit_does_not_duplicate_container() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-mig-dedup-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+
+    migrate_root(&root);
+    let found = container_versions(&root);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "slot");
+    assert_eq!(found[0].dir, dir.join("v1"));
+    assert!(!old.exists(), "old folder should be removed during recovery");
+
+    // Re-create the crash-after-commit state to exercise the quota path.
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let used = {
+        let _saves = saves_write();
+        used_bytes_except(&root, None, true)
+    };
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(used, 4);
 }
 
 /// Deletes a container: renamed away (one step), then removed.

@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     pub(crate) renodx: Option<crate::renodx::Role>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -110,7 +110,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 renodx: crate::renodx::role(stage, bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -379,7 +379,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Arc::from([]),
         renodx: first.renodx,
         translated,
         quad: OnceLock::new(),
@@ -954,6 +954,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
