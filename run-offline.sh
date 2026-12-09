@@ -62,7 +62,7 @@ args=(--unshare-user --disable-userns --unshare-all --cap-drop ALL
       --setenv LARP_SHADER_REPLACE 'Z:\app\shader-replace'
       --setenv LARP_NO_MODS 1
       --setenv CNF_LUCIA_WARDROBE 1
-      --setenv LARP_NATIVE_SHADERS '0873f80dd84a3c5c 32ed072b9f845048 3592426e3e9142d8 36f04a4ed0ad1d9b b58eb3ca6ee46427 f22a76fcb967ee59 f607780aa8e502d0'
+      --setenv LARP_NATIVE_SHADERS '0873f80dd84a3c5c 32ed072b9f845048 f607780aa8e502d0'
       --setenv MESA_SHADER_CACHE_DIR /state/mesa-cache
       --setenv VKD3D_SHADER_CACHE_PATH /state/vkd3d-cache
       --setenv WINEDLLOVERRIDES 'd3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe,mscoree,mshtml=d'
@@ -172,12 +172,41 @@ if [[ "$mode" == --play ]]; then
            --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/radeon_icd.json)
 fi
 
+host_session=()
+if [[ "$mode" == --play && -x /usr/bin/game-performance ]]; then
+    # The helper below inhibits desktop idle without also blocking shutdown.
+    export GAME_PERFORMANCE_SCREENSAVER_ON=1
+    host_session+=(/usr/bin/game-performance)
+fi
+
 # Drop inherited descriptors so the workload cannot reuse a host socket or file.
-exec /usr/bin/flock -n -E 75 "$base/state/launcher.lock" /usr/bin/python3 -IS -c '
-import os, sys
+exec /usr/bin/flock -n -E 75 "$base/state/launcher.lock" "${host_session[@]}" /usr/bin/python3 -I -c '
+import os, subprocess, sys
 os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-os.execv(sys.argv[1], sys.argv[1:])
-' /usr/bin/bwrap "${args[@]}" -- /usr/bin/bash -euc '
+mode, *command = sys.argv[1:]
+if mode != "--play":
+    os.execv(command[0], command)
+
+# Keep the session bus connection outside Bubblewrap and alive for the
+# lifetime of the child. Disconnecting releases both desktop inhibitors.
+try:
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+except (ImportError, ValueError, RuntimeError) as error:
+    print(f"cnf-offline: desktop inhibition unavailable: {error}", file=sys.stderr)
+    os.execv(command[0], command)
+
+for interface in ("org.freedesktop.ScreenSaver", "org.freedesktop.PowerManagement.Inhibit"):
+    try:
+        bus.call_sync(interface, "/" + interface.replace(".", "/"), interface,
+                      "Inhibit", GLib.Variant("(ss)", ("CNF (Offline)", "Game running")),
+                      GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NONE, 1500)
+    except GLib.Error as error:
+        print(f"cnf-offline: {interface}: {error.message}", file=sys.stderr)
+
+status = subprocess.call(command)
+sys.exit(status if status >= 0 else 128 - status)
+' "$mode" /usr/bin/bwrap "${args[@]}" -- /usr/bin/bash -euc '
     mode=$1
     if [[ "$mode" == --check ]]; then
         python3 -IS -c "
@@ -201,6 +230,13 @@ print(\"Offline namespace and mount checks passed\")
     mkdir -p /state/{cache,data,mesa-cache,vkd3d-cache}
     if [[ -d /fsr4 ]]; then
         install -m 644 /fsr4/{amdxc64,amdxcffx64}.dll "$WINEPREFIX/drive_c/windows/system32/"
+        # AMD FidelityFX FG 4 needs a Windows 11 build number. Scope this
+        # to larp.exe in the offline prefix, rather than changing Wine globally.
+        appdefaults="HKCU\Software\Wine\AppDefaults\larp.exe"
+        if ! wine reg query "$appdefaults" /v Version 2>/dev/null | grep -Eq "REG_SZ[[:space:]]+win11[[:space:]]*$"; then
+            wine reg add "$appdefaults" /v Version /t REG_SZ /d win11 /f >/dev/null
+            wineserver -w
+        fi
     fi
     if [[ "$mode" != --check ]]; then
         test -r /game/game_scarlett_master.exe
@@ -221,7 +257,7 @@ print(\"Offline namespace and mount checks passed\")
                     cd "$nr_app"
                     echo "DLSSNR-AMD: Ferestre Vulkan feeder (CC_SMALL_FP8)"
                     result=0
-                    wine ./larp.exe run "Z:\game\game_scarlett_master.exe" --execute || result=$?
+                    wine ./larp.exe run "Z:\game\game_scarlett_master.exe" --execute --console series-x || result=$?
                     mkdir -p /state/dlssnr-logs
                     for log in ReShade.log dlssnr-amd.log; do
                         if [[ -f "$log" ]]; then install -m 600 -- "$log" "/state/dlssnr-logs/$log"; fi
@@ -233,7 +269,7 @@ print(\"Offline namespace and mount checks passed\")
             if [[ "$LARP_DLSSNR_STATUS" != off ]]; then
                 printf "DLSSNR-AMD unavailable (%s); starting normally\n" "$LARP_DLSSNR_STATUS" >&2
             fi
-            exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" --execute
+            exec wine /app/larp.exe run "Z:\game\game_scarlett_master.exe" --execute --console series-x
             ;;
     esac
 ' cnf-offline "$mode" "$HOME" </dev/null
