@@ -848,6 +848,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
+    crate::dlssfg::begin_streamline_present();
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -869,6 +870,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
+        // A title compute list may have written these copies.
+        if let Some(host) = crate::host::host() {
+            host.order_frame_generation();
+        }
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };

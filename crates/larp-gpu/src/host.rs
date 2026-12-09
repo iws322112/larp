@@ -65,6 +65,18 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+#[derive(Debug)]
+pub(crate) enum RunOwnError {
+    NotSubmitted(windows::core::Error),
+    Submitted(windows::core::Error),
+}
+
+impl From<windows::core::Error> for RunOwnError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::NotSubmitted(error)
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -10335,6 +10347,15 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    /// Frame generation reads its input copies on the graphics queue, but
+    /// neither its bare list nor Streamline's present is a title submission
+    /// whose value waits would order that read. Put it behind every compute
+    /// submission already signalled on the host queue, through the usual wait.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is signalled on its fence up to `value` (a
     /// value signalled already): a wait on the queue, unless it was told
@@ -10914,7 +10935,7 @@ impl Host {
     /// cannot advance `STARTED` ahead of this list and `late` `COMPUTE`
     /// flights cannot land and `bury(started + 1)` before `fences[GRAPHICS]`
     /// completes this mark.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> Result<(), RunOwnError> {
         let cmd: ID3D12CommandList = list.cast()?;
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -10930,8 +10951,8 @@ impl Host {
         }
         self.card_sent(crate::queues::GRAPHICS);
         active.finish_run_own();
-        mark?;
-        signalled
+        mark.map_err(RunOwnError::Submitted)?;
+        signalled.map_err(RunOwnError::Submitted)
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -20425,7 +20446,7 @@ mod safe_stamp_tests {
             let host = mock_host::MockHostGuard::new();
             let bad_list = mock_host::new_mock_non_command_list();
             let own_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
-            assert!(host.run_own(&bad_list, &own_fence, 1).is_err());
+            assert!(matches!(host.run_own(&bad_list, &own_fence, 1), Err(RunOwnError::NotSubmitted(_))));
             assert_window_idle();
             assert_eq!(host.run_own_fence.load(Ordering::SeqCst), 0);
             assert!(host.take_ops().is_empty());
@@ -20455,7 +20476,7 @@ mod safe_stamp_tests {
                 pause.allow_proceed();
                 handle.join().expect("run_own thread")
             });
-            assert!(res.is_err());
+            assert!(matches!(res, Err(RunOwnError::Submitted(_))));
             assert_window_idle();
             assert_eq!(STARTED.load(Ordering::SeqCst), base);
             assert_buries_at(&deferred, base, base + 1, "post-ExecuteCommandLists Signal failure");
