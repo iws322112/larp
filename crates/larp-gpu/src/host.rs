@@ -17355,8 +17355,11 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !pq && !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        if !streamline
+            && (!pq || (on_wine() && self.is_amd()))
+            && crate::dlssfg::present(
+                self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], source_format, out, pq, read_now,
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);

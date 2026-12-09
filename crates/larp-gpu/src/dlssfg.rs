@@ -1264,8 +1264,8 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
     swap_chain: IDXGISwapChain3,
-    /// The size and format of the swap chain's buffers.
-    window: ([u32; 2], DXGI_FORMAT),
+    /// Swap-chain size, format and whether the source is native HDR10 PQ.
+    window: ([u32; 2], DXGI_FORMAT, bool),
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
@@ -1347,7 +1347,7 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT, bool)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
@@ -1494,7 +1494,7 @@ impl Presenting {
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
         let Ok(back) = back else { return };
-        let (size, format) = self.window;
+        let (size, format, pq) = self.window;
         let motion = self
             .motion
             .as_ref()
@@ -1502,7 +1502,9 @@ impl Presenting {
             .map(|m| (m.texture.clone(), m.scale, m.size, m.each));
         // Copied where it has the window's size, drawn stretched where not.
         // HDR: an HDR10 window of ours is drawn into, never copied into.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+        let whole = !pq
+            && pictures.made_for.2 == format.0
+            && [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && !crate::planes::hdr()
             && crate::planes::aspect_viewport(size).is_none();
@@ -1548,12 +1550,12 @@ impl Presenting {
                             source,
                             DXGI_FORMAT(pictures.made_for.2),
                             false,
-                            false,
+                            pq,
                             moved,
                         );
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true, false);
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true, pq);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1567,17 +1569,20 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
+        if ran && self.present() && pq && matches!(shown, Shown::Generated(_)) {
+            static FIRST: Once = Once::new();
+            FIRST.call_once(|| tracing::info!("FSR frame generation: first generated native HDR10 frame presented over scRGB"));
         }
     }
 
-    fn present(&self) {
+    fn present(&self) -> bool {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (interval, flags) = crate::host::present_args();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(interval, flags) });
+        let result = unsafe { self.swap_chain.Present(interval, flags) };
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
+        result.0 == 0
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -2112,7 +2117,7 @@ fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    window: ([u32; 2], DXGI_FORMAT),
+    window: ([u32; 2], DXGI_FORMAT, bool),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
     let current = generated_each();
@@ -2178,6 +2183,8 @@ pub(crate) fn present(
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    window_format: DXGI_FORMAT,
+    pq: bool,
     plain: bool,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
@@ -2186,16 +2193,17 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    let target = wanted();
+    let mut target = wanted();
+    if pq && target.0 != Generator::Fsr {
+        target.1 = 0;
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    // HDR: the window's format, which may differ from the pictures'.
-    let window_format = crate::planes::out_format(format);
-    let each = switch(&mut presenting, host, swap_chain, (window, window_format), target);
+    let each = switch(&mut presenting, host, swap_chain, (window, window_format, pq), target);
     if each == 0 {
         return false;
     }
@@ -2208,7 +2216,7 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
-    p.window = (window, window_format);
+    p.window = (window, window_format, pq);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -2269,7 +2277,7 @@ pub(crate) fn present(
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format, pq)
             }
         },
     };
@@ -2400,6 +2408,7 @@ pub(crate) fn present(
                             output: &pictures.generated[0],
                             size,
                             format,
+                            pq,
                             render: inputs.render,
                             jitter: inputs.jitter,
                             vectors_scale: inputs.vectors_scale,
