@@ -540,7 +540,7 @@ fn remaining(root: &Path) -> u64 {
     };
     QUOTA
         .saturating_sub(used)
-        .min(storage::disk_free(root))
+        .min(storage::disk_free(root).unwrap_or(0))
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -626,7 +626,7 @@ impl UpdateData {
                 .sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
+        let free = storage::disk_free(root).unwrap_or(0);
         if (written as u64) > free {
             return OUT_OF_LOCAL_STORAGE;
         }
