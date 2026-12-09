@@ -16348,6 +16348,36 @@ mod int_image_load_tests {
     }
 
     #[test]
+    fn half_add_bytecode_reaches_final_dxil() {
+        // Decode and lower GFX10 bytecode through the compute path, then inspect its final DXIL.
+        let dxil = emit_image_load_cs(&[vop2(0x32, 0, 1, 256 + 2)]);
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.legacyF16ToF32"), "{names:?}");
+        assert!(dxil.windows(4).any(|bytes| bytes == b"DXIL"), "missing DXIL part");
+    }
+
+    #[test]
+    fn same_round_cross_lane_dependency_reaches_final_dxil() {
+        // Decode and lower a real GFX10 instruction sequence: lanes produce a value, lane 0
+        // reads it across the wave, then every lane consumes that cross-lane value.
+        let mut body = vec![vop2(0x03, 6, 3, 256 + 5)]; // v_add_f32 v6, v5, v3
+        body.extend_from_slice(&vop3(0x360, 2, 256 + 6, 128, 0)); // v_readlane_b32 s2, v6, 0
+        body.push(vop2(0x03, 0, 6, 2)); // v_add_f32 v0, v6, s2
+
+        let dxil = emit_image_load_cs(&body);
+        let names = dxil_names(&dxil);
+        assert!(
+            names.iter().any(|name| name == "dx.op.waveReadLaneAt.i32"),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "dx.op.rawBufferStore.i32"),
+            "{names:?}"
+        );
+        assert!(dxil.windows(4).any(|bytes| bytes == b"DXIL"), "missing DXIL part");
+    }
+
+    #[test]
     fn int_image_load_signed_cvt_emits_texture_load_i32() {
         // v_cvt_f32_i32 v0, v5
         let names = dxil_names(&emit_image_load_cs(&[vop1(0x005, 0, 256 + 5)]));
